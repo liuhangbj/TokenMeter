@@ -291,6 +291,7 @@ impl Provider for GlmApiProvider {
                 currency: "CNY".into(),
                 available: total > 0.0,
             }),
+            credits: None,
             windows,
             fidelity: if packages.is_some() {
                 Fidelity::Estimated

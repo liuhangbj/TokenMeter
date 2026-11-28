@@ -189,6 +189,7 @@ fn build_snapshot(
         plan_name: None,
         billing: BillingMode::PayAsYouGo,
         balance,
+        credits: None,
         windows: key_windows(key.as_ref()),
         fidelity: if exact {
             Fidelity::Exact

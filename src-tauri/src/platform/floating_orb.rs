@@ -87,8 +87,14 @@ pub fn get_or_create(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     let account_count = crate::core::store::configured_accounts().len();
     let (width, height) = layout_size(current.floating_orb.collapsed, account_count, current.theme);
 
-    let window = WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::App("index.html".into()))
-        .title("TokenMeter Floating Orb")
+    let builder =
+        WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::App("index.html".into()));
+    #[cfg(feature = "workbuddy-desktop-qa")]
+    let builder = super::desktop_qa::isolate_webview(builder)
+        .title(format!("{} Orb", crate::core::desktop_qa::PRODUCT));
+    #[cfg(not(feature = "workbuddy-desktop-qa"))]
+    let builder = builder.title("TokenMeter Floating Orb");
+    let window = builder
         .inner_size(width, height)
         .resizable(false)
         .decorations(false)

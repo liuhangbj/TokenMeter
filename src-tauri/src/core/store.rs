@@ -16,7 +16,7 @@
 //! 这是无签名环境下的现实折中。
 #![allow(dead_code)]
 
-use crate::core::providers::Credential;
+use crate::core::providers::{Credential, CredentialReadScope};
 use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
@@ -27,9 +27,10 @@ use base64::{
     Engine as _,
 };
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde_json::{json, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -53,8 +54,32 @@ pub struct CredentialAccount {
     pub provider_id: String,
 }
 
+/// The authenticated-encryption nonce changes on every successful write. Hashing
+/// the sealed entry gives us an opaque revision without changing the file format.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Revision([u8; 32]);
+
+pub(crate) struct VersionedCredential {
+    pub(crate) credential: Credential,
+    pub(crate) revision: Revision,
+}
+
+fn revision(sealed: &str) -> Revision {
+    Revision(Sha256::digest(sealed.as_bytes()).into())
+}
+
+fn current_revision(store: &Value, account_id: &str) -> Option<Revision> {
+    store.get(account_id)?.as_str().map(revision)
+}
+
 /// 数据目录：macOS ~/Library/Application Support/TokenMeter，Windows %APPDATA%\TokenMeter
 /// 可用环境变量 TOKENMETER_DATA_DIR 覆盖（本机 dev 测试实例隔离数据用）。
+#[cfg(all(feature = "workbuddy-desktop-qa", not(test)))]
+pub(crate) fn data_dir() -> Result<PathBuf> {
+    crate::core::desktop_qa::data_dir().map(Path::to_path_buf)
+}
+
+#[cfg(not(all(feature = "workbuddy-desktop-qa", not(test))))]
 pub(crate) fn data_dir() -> Result<PathBuf> {
     if let Ok(dir) = std::env::var("TOKENMETER_DATA_DIR") {
         if !dir.trim().is_empty() {
@@ -264,42 +289,102 @@ pub fn create_credential(provider_id: &str, cred: &Credential) -> Result<String>
     Ok(account_id)
 }
 
+pub(crate) fn create_scoped_credential(
+    provider_id: &str,
+    scope: CredentialReadScope,
+    credential: &Credential,
+) -> Result<String> {
+    let read_key = scope.key(credential)?;
+    let _guard = store_write_lock()?;
+    let mut store = read_store()?;
+    let key = load_or_create_key()?;
+    // Use a fresh comparison key for each save. Neither tag is retained.
+    let mut comparison_key = [0; 32];
+    rand::rngs::OsRng.fill_bytes(&mut comparison_key);
+    let candidate = <Hmac<Sha256> as Mac>::new_from_slice(&comparison_key)
+        .map_err(|_| anyhow!("无法比较凭证"))?;
+    let mut incoming = candidate.clone();
+    incoming.update(read_key.as_bytes());
+    let expected = incoming.finalize().into_bytes();
+    for (id, value) in store.as_object().into_iter().flatten() {
+        if provider_id_from_account_id(id) != provider_id {
+            continue;
+        }
+        let sealed = value
+            .as_str()
+            .ok_or_else(|| anyhow!("无法核对现有查询凭证"))?;
+        let existing = decode_credential(&key, sealed)?;
+        if scope.matches(&existing) {
+            let mut tag = candidate.clone();
+            tag.update(scope.key(&existing)?.as_bytes());
+            if tag.verify_slice(&expected).is_ok() {
+                return Err(anyhow!("此范围的查询凭证已添加"));
+            }
+        }
+    }
+    let id = new_opaque_account_id(&store, provider_id);
+    store[&id] = json!(encrypt_with(
+        &key,
+        &serde_json::to_string(&credential.data)?
+    )?);
+    write_store(&store)?;
+    Ok(id)
+}
+
 pub fn load_credential(provider_id: &str) -> Option<Credential> {
-    let store = read_store().ok()?;
-    let sealed = store.get(provider_id)?.as_str()?;
-    let key = load_or_create_key().ok()?;
+    load_versioned(provider_id)
+        .ok()
+        .flatten()
+        .map(|entry| entry.credential)
+}
+
+pub(crate) fn load_versioned(account_id: &str) -> Result<Option<VersionedCredential>> {
+    let _guard = store_write_lock()?;
+    let mut store = read_store()?;
+    let Some(record) = store.get(account_id) else {
+        return Ok(None);
+    };
+    let sealed = record.as_str().ok_or_else(|| anyhow!("凭证槽格式无效"))?;
+    let key = load_or_create_key()?;
+    let mut current = revision(sealed);
     match decrypt_with(&key, sealed) {
         Ok(json) => {
-            let data = serde_json::from_str(&json).ok()?;
-            Some(Credential { data })
+            let data = serde_json::from_str(&json).context("凭证内容无效")?;
+            Ok(Some(VersionedCredential {
+                credential: Credential { data },
+                revision: current,
+            }))
         }
         Err(_) => {
             // 迁移：旧版本用设备指纹派生密钥。若旧密钥能解开，则用新密钥重写该条。
             let legacy = legacy_master_key();
             match decrypt_with(&legacy, sealed) {
                 Ok(json) => {
-                    log::info!("{provider_id}: 检测到旧版加密，迁移到随机密钥");
-                    let data = serde_json::from_str(&json).ok()?;
+                    let data = serde_json::from_str(&json).context("旧版凭证内容无效")?;
                     if let Ok(new_sealed) = encrypt_with(&key, &json) {
-                        if let Ok(_guard) = store_write_lock() {
-                            if let Ok(mut store) = read_store() {
-                                store[provider_id] = json!(new_sealed);
-                                let _ = write_store(&store);
-                            }
+                        let updated = revision(&new_sealed);
+                        store[account_id] = json!(new_sealed);
+                        if write_store(&store).is_ok() {
+                            log::info!("{account_id}: 旧版凭证已迁移到随机密钥");
+                            current = updated;
                         }
                     }
-                    Some(Credential { data })
+                    Ok(Some(VersionedCredential {
+                        credential: Credential { data },
+                        revision: current,
+                    }))
                 }
-                Err(e) => {
-                    log::warn!("凭证 {} 解密失败: {e}", provider_id);
-                    None
-                }
+                Err(_) => Err(anyhow!("无法解密账户凭证")),
             }
         }
     }
 }
 
 pub fn delete_credential(account_id: &str) -> Result<()> {
+    delete_and_then(account_id, || {})
+}
+
+pub(crate) fn delete_and_then(account_id: &str, clear: impl FnOnce()) -> Result<()> {
     let _guard = store_write_lock()?;
     let mut store = read_store()?;
     if let Some(map) = store.as_object_mut() {
@@ -307,35 +392,145 @@ pub fn delete_credential(account_id: &str) -> Result<()> {
             write_store(&store)?;
         }
     }
+    clear();
     Ok(())
+}
+
+pub(crate) fn save_if_current(
+    account_id: &str,
+    expected: Revision,
+    credential: &Credential,
+) -> Result<Option<Revision>> {
+    let _guard = store_write_lock()?;
+    let mut store = read_store()?;
+    if current_revision(&store, account_id) != Some(expected) {
+        return Ok(None);
+    }
+    let key = load_or_create_key()?;
+    let sealed = encrypt_with(&key, &serde_json::to_string(&credential.data)?)?;
+    let next = revision(&sealed);
+    store[account_id] = json!(sealed);
+    write_store(&store)?;
+    Ok(Some(next))
+}
+
+pub(crate) fn with_current(
+    account_id: &str,
+    expected: Revision,
+    publish: impl FnOnce(),
+) -> Result<bool> {
+    let _guard = store_write_lock()?;
+    if current_revision(&read_store()?, account_id) != Some(expected) {
+        return Ok(false);
+    }
+    publish();
+    Ok(true)
+}
+
+/// Keeps the opaque local slot stable on reauthorization, and serializes duplicate
+/// detection with writes. Values for other providers and unknown fields are preserved.
+pub(crate) fn save_browser_credential(
+    provider_id: &str,
+    target: Option<(&str, Revision)>,
+    incoming: &Credential,
+    same_account: impl Fn(&Credential, &Credential) -> Result<bool>,
+    publish: impl FnOnce(&str),
+) -> Result<String> {
+    let _guard = store_write_lock()?;
+    let mut store = read_store()?;
+    if let Some((account_id, expected)) = target {
+        if provider_id_from_account_id(account_id) != provider_id
+            || current_revision(&store, account_id) != Some(expected)
+        {
+            return Err(anyhow!("账户已更改或移除，请重新开始授权"));
+        }
+    }
+    let key = load_or_create_key()?;
+    let mut data = incoming.data.clone();
+    let account_id = if let Some((account_id, _)) = target {
+        let sealed = store[account_id]
+            .as_str()
+            .ok_or_else(|| anyhow!("账户已移除"))?;
+        let mut previous = decode_credential(&key, sealed)?;
+        if !same_account(&previous, incoming)? {
+            return Err(anyhow!("请选择此账户原来的地区、账号和团队"));
+        }
+        merge_fields(&mut previous.data, &data);
+        data = previous.data;
+        account_id.to_owned()
+    } else {
+        for (account_id, sealed) in store.as_object().into_iter().flatten() {
+            if provider_id_from_account_id(account_id) == provider_id {
+                if let Some(sealed) = sealed.as_str() {
+                    if same_account(&decode_credential(&key, sealed)?, incoming)? {
+                        return Err(anyhow!("该账户已添加，请在账号管理中重新授权"));
+                    }
+                }
+            }
+        }
+        new_opaque_account_id(&store, provider_id)
+    };
+    store[&account_id] = json!(encrypt_with(&key, &serde_json::to_string(&data)?)?);
+    write_store(&store)?;
+    publish(&account_id);
+    Ok(account_id)
+}
+
+fn new_opaque_account_id(store: &Value, provider_id: &str) -> String {
+    // No upstream account, tenant or key data contributes to the local ID.
+    loop {
+        let mut bytes = [0; 16];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        let id = format!("{provider_id}#{}", URL_SAFE_NO_PAD.encode(bytes));
+        if store.get(&id).is_none() {
+            return id;
+        }
+    }
+}
+
+fn decode_credential(key: &[u8; 32], sealed: &str) -> Result<Credential> {
+    let plain = decrypt_with(key, sealed).map_err(|_| anyhow!("无法解密账户凭证"))?;
+    let data = serde_json::from_str(&plain).map_err(|_| anyhow!("凭证内容无效"))?;
+    Ok(Credential { data })
+}
+
+pub(crate) fn merge_fields(current: &mut Value, updated: &Value) {
+    if let (Some(current), Some(updated)) = (current.as_object_mut(), updated.as_object()) {
+        for (key, value) in updated {
+            merge_fields(current.entry(key.clone()).or_insert(Value::Null), value);
+        }
+    } else {
+        *current = updated.clone();
+    }
 }
 
 /// 列出已配置账号。旧版 `provider_id` 键会兼容地视为该平台的第一个账号。
 pub fn configured_accounts() -> Vec<CredentialAccount> {
-    let store = match read_store() {
-        Ok(store) => store,
-        Err(error) => {
-            log::error!("读取凭证账号失败: {error:#}");
-            return Vec::new();
-        }
-    };
-    store
-        .as_object()
-        .cloned()
-        .map(|m| {
-            m.into_iter()
-                // 凭证存储的值始终是密文字符串；跳过无效/未来扩展字段。
-                .filter(|(_, value)| value.is_string())
-                .map(|(account_id, _)| CredentialAccount {
-                    provider_id: provider_id_from_account_id(&account_id).to_string(),
-                    account_id,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    configured_accounts_strict(|_| false).unwrap_or_else(|_| {
+        log::error!("读取凭证账号失败");
+        Vec::new()
+    })
 }
 
-fn provider_id_from_account_id(account_id: &str) -> &str {
+pub(crate) fn configured_accounts_strict(
+    is_observed: impl Fn(&str) -> bool,
+) -> Result<Vec<CredentialAccount>> {
+    let store = read_store()?;
+    Ok(store
+        .as_object()
+        .into_iter()
+        .flatten()
+        // Retain malformed entries only for known slots so the scheduler can
+        // surface their read error. Other non-string entries may be extensions.
+        .filter(|(id, value)| value.is_string() || is_observed(id))
+        .map(|(account_id, _)| CredentialAccount {
+            provider_id: provider_id_from_account_id(account_id).to_string(),
+            account_id: account_id.clone(),
+        })
+        .collect())
+}
+
+pub(crate) fn provider_id_from_account_id(account_id: &str) -> &str {
     account_id
         .split_once('#')
         .map_or(account_id, |(provider_id, _)| provider_id)

@@ -5,7 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { AccountCardModel, AppSettings as Settings } from "./types";
 import { ProviderCard } from "./ProviderCard";
 import { SettingsPanel } from "./SettingsPanel";
-import { AddProvider } from "./AddProvider";
+import { AddProvider, BrowserPollFlow } from "./AddProvider";
 import {
   currentUpdateState,
   installAndRelaunch,
@@ -14,6 +14,7 @@ import {
   type UpdateState,
 } from "./updater";
 import { UpdateNotice } from "./UpdateNotice";
+import { QaFixtureLabel } from "./QaFixtureLabel";
 import { IconSettings, IconSort, IconCheck, IconRefresh, IconGauge } from "./icons";
 import {
   applyTheme, readStoredAppearance, readStoredTheme, subscribeSystemAppearance,
@@ -67,7 +68,7 @@ function urgency(card: AccountCardModel): number {
   const used = card.primary.health_used_percent ?? 0;
   if (used > 0) return used;
   if (card.status === "Exhausted") return 100;
-  if (card.primary.value !== null) return 1;
+  if (card.primary.value !== null || card.primary.exact_decimal) return 1;
   return 0;
 }
 
@@ -102,6 +103,8 @@ export default function App() {
   const [configured, setConfigured] = useState(false); // 是否已配置过 provider
   const [gotUpdate, setGotUpdate] = useState(false);    // 是否收到过一次刷新完成事件
   const [view, setView] = useState<"home" | "add">("home"); // 内嵌视图：主面板 / 添加供应商
+  const [reauth, setReauth] = useState<AccountCardModel | null>(null);
+  const loadEpoch = useRef(0);
   const [updateState, setUpdateState] = useState<UpdateState>(currentUpdateState());
 
   // 固定区（标题 + 设置）不参与滚动；内容区独立滚动。窗口按两区自然高度
@@ -195,20 +198,24 @@ export default function App() {
   }, []);
 
   const load = useCallback(async () => {
+    const epoch = ++loadEpoch.current;
     try {
       const data = await invoke<AccountCardModel[]>("get_account_cards");
+      if (loadEpoch.current !== epoch) return;
       setCards(data);
       if (data.length === 0) {
         // 首屏防闪烁：启动时快照还没抓完，先确认是否已有配置，
         // 避免把"正在获取"误显示成"还没有添加供应商"。
         const has = await invoke<boolean>("has_configured_providers").catch(() => false);
-        setConfigured(has);
+        if (loadEpoch.current === epoch) setConfigured(has);
       }
     } catch (e) {
       console.error("get_account_cards 失败", e);
     } finally {
-      setLoading(false);
-      setSpinning(false);
+      if (loadEpoch.current === epoch) {
+        setLoading(false);
+        setSpinning(false);
+      }
     }
   }, []);
 
@@ -261,7 +268,15 @@ export default function App() {
     setTimeout(load, 800);
   };
 
-  const onAdd = () => setView("add");
+  const onAdd = () => {
+    setReauth(null);
+    setView("add");
+  };
+  const closeAuth = () => {
+    setReauth(null);
+    setView("home");
+    void load();
+  };
 
   const defaultAccountName = (accountId: string) => {
     const returned = cards.find((card) => card.account_id === accountId)?.account_label;
@@ -278,6 +293,7 @@ export default function App() {
     setRemoveBusyAccountId(accountId);
     try {
       await invoke("remove_provider", { accountId });
+      ++loadEpoch.current;
       setCards((current) => current.filter((card) => card.account_id !== accountId));
       setCustomOrder((current) => current.filter((id) => id !== accountId));
       setSettings((current) => current ? withoutAccountReferences(current, accountId) : current);
@@ -361,12 +377,23 @@ export default function App() {
       {view === "add" ? (
         <div className="popover-scroll popover-scroll-add">
           <div ref={contentRef} className="popover-content">
-            <AddProvider onDone={() => setView("home")} />
+            <QaFixtureLabel />
+            {reauth ? (
+              <BrowserPollFlow
+                key={reauth.account_id}
+                providerId={reauth.provider.id}
+                accountId={reauth.account_id}
+                hint="请使用此槽位原来的账号与团队登录。"
+                onBack={closeAuth}
+                onDone={closeAuth}
+              />
+            ) : <AddProvider onDone={closeAuth} />}
           </div>
         </div>
       ) : (
         <div className="popover-body">
           <div ref={fixedRef} className="popover-fixed">
+            <QaFixtureLabel />
             <div className="popover-head">
               <span className="popover-mark"><IconGauge /></span>
               <span className="popover-title">TokenMeter</span>
@@ -482,6 +509,19 @@ export default function App() {
                   && renamingAccountId !== s.account_id
                   && removingAccountId !== s.account_id && (
                   <div className="sort-arrows">
+                    {s.can_reauthorize && (
+                      <button
+                        className="sort-btn"
+                        type="button"
+                        title="重新授权"
+                        onClick={() => {
+                          setReauth(s);
+                          setView("add");
+                        }}
+                      >
+                        ⟳
+                      </button>
+                    )}
                     <button
                       className="sort-btn"
                       type="button"

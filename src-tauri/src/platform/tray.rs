@@ -254,14 +254,23 @@ pub(crate) fn get_or_create_panel(app: &tauri::AppHandle) -> Option<tauri::Webvi
     #[cfg(not(target_os = "windows"))]
     let initial_height = PANEL_H;
 
-    WebviewWindowBuilder::new(app, "popover", WebviewUrl::App("index.html".into()))
-        .title("TokenMeter")
+    let builder = WebviewWindowBuilder::new(app, "popover", WebviewUrl::App("index.html".into()));
+    #[cfg(feature = "workbuddy-desktop-qa")]
+    let builder =
+        super::desktop_qa::isolate_webview(builder).title(crate::core::desktop_qa::PRODUCT);
+    #[cfg(not(feature = "workbuddy-desktop-qa"))]
+    let builder = builder.title("TokenMeter");
+    #[cfg(feature = "workbuddy-desktop-qa")]
+    let always_on_top = !crate::core::desktop_qa::stable_panel();
+    #[cfg(not(feature = "workbuddy-desktop-qa"))]
+    let always_on_top = true;
+    builder
         .inner_size(PANEL_W as f64, initial_height as f64)
         .resizable(false)
         .decorations(false)
         // macOS：透明窗口 + 圆角外透明；Windows：透明不可靠且实色面板不需要
         .transparent(cfg!(target_os = "macos"))
-        .always_on_top(true)
+        .always_on_top(always_on_top)
         .skip_taskbar(true)
         // 无边框透明窗口的原生阴影仍按宿主矩形绘制，无法可靠贴合
         // WebView 内的 CSS 圆角，底部会露出尖角。所有平台统一由 CSS
@@ -424,7 +433,7 @@ pub fn build_tray(app: &tauri::AppHandle) -> anyhow::Result<()> {
         .icon_as_template(is_template) // macOS 模板图随菜单栏变色；Windows 用彩色图
         .menu(&menu)
         .show_menu_on_left_click(false) // 左键用于弹面板，菜单走右键
-        .tooltip("TokenMeter")
+        .tooltip(app.config().product_name.as_deref().unwrap_or("TokenMeter"))
         .on_menu_event(|app, event| match event.id.as_ref() {
             "quit" => {
                 log::info!("用户退出");

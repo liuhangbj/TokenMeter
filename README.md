@@ -14,7 +14,7 @@
 
 ### 🧩 多平台接入，一个面板全掌握
 
-OpenAI Codex、Claude、Kimi、DeepSeek、Gemini、GLM、MiniMax、OpenRouter、火山引擎、SiliconFlow 国际站……订阅套餐和按量 API 统一成一套语言：余量百分比、余额、重置倒计时。15 个平台接口已开放接入，持续增加，新平台只需字段映射即可接入。
+OpenAI Codex、Claude、Kimi、DeepSeek、Gemini、GLM、MiniMax、OpenRouter、火山引擎、SiliconFlow 国际站、WorkBuddy 国内个人……订阅套餐和按量 API 统一显示余量百分比、余额与重置倒计时。当前提供 16 个接入项。WorkBuddy 仅支持国内个人账户，通过系统浏览器授权后查看可用积分。
 
 ### 🎨 三套主题，三种质感
 

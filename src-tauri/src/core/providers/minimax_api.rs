@@ -264,6 +264,7 @@ impl Provider for MiniMaxApiProvider {
                 currency: currency.into(),
                 available: total > 0.0,
             }),
+            credits: None,
             windows: balance_windows(&root, currency),
             fidelity: Fidelity::Exact,
             status: if total > 0.0 {

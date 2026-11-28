@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import FloatingOrb from "./FloatingOrb";
+import { QaFixtureLabel } from "./QaFixtureLabel";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "@fontsource-variable/oxanium";
@@ -41,7 +42,7 @@ window.addEventListener("unhandledrejection", (e) => {
 });
 
 function Root() {
-  return IS_FLOATING_ORB ? <FloatingOrb /> : <App />;
+  return IS_FLOATING_ORB ? <><FloatingOrb /><QaFixtureLabel orb /></> : <App />;
 }
 
 ReactDOM.createRoot(document.getElementById("root")!).render(

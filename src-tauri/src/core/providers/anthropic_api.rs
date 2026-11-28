@@ -292,6 +292,7 @@ impl Provider for AnthropicApiProvider {
             plan_name: None,
             billing: BillingMode::PayAsYouGo,
             balance: None,
+            credits: None,
             windows: usage_windows(cost, &currency, usage.as_ref()),
             fidelity: if usage.is_some() {
                 Fidelity::Exact

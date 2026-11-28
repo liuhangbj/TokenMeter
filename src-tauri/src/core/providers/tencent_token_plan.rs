@@ -182,6 +182,7 @@ impl Provider for TencentTokenPlanProvider {
             plan_name,
             billing: BillingMode::Subscription,
             balance: None,
+            credits: None,
             windows,
             fidelity: Fidelity::Exact,
             status,

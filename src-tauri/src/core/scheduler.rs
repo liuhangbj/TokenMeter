@@ -23,7 +23,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 /// 内存态最新快照表：account_id → 最近一次抓取结果。仅存活于进程内，不写文件。
-pub type Snapshots = Arc<RwLock<HashMap<String, ProviderSnapshot>>>;
+pub type Snapshots = Arc<RwLock<HashMap<String, Arc<ProviderSnapshot>>>>;
 
 pub fn new_snapshots() -> Snapshots {
     Arc::new(RwLock::new(HashMap::new()))
@@ -86,87 +86,250 @@ fn mark_identity_refresh_attempt(cred: &mut Credential, now: i64) {
     }
 }
 
-/// 抓取单个 provider，遇 AuthExpired 自动 refresh 后重试一次。
-/// 返回 Err 表示抓取失败（调用方把缓存旧数据标记为 NetworkError）。
-async fn fetch_one(
-    p: &Arc<dyn providers::Provider>,
+/// Insert a snapshot under the account's current version.
+pub(crate) fn publish_snapshot(
+    cache: &Snapshots,
     account_id: &str,
-) -> Result<ProviderSnapshot, String> {
-    let mut cred =
-        store::load_credential(account_id).ok_or_else(|| format!("{} 无凭证", account_id))?;
-    let now = chrono::Utc::now().timestamp();
-    if needs_identity_refresh(p.id(), &cred, now) {
-        log::info!("{} ({}) 补全账号身份字段", p.id(), account_id);
-        match p.refresh(&cred).await {
-            Ok(Some(mut refreshed)) => {
-                mark_identity_refresh_attempt(&mut refreshed, now);
-                if let Err(error) = store::save_credential(account_id, &refreshed) {
-                    log::warn!("{} ({}) 身份补全凭证保存失败: {error}", p.id(), account_id);
-                }
-                cred = refreshed;
-            }
-            Ok(None) => {
-                mark_identity_refresh_attempt(&mut cred, now);
-                let _ = store::save_credential(account_id, &cred);
-                log::warn!("{} ({}) 身份补全未返回新凭证，稍后重试", p.id(), account_id);
-            }
-            Err(error) => {
-                mark_identity_refresh_attempt(&mut cred, now);
-                let _ = store::save_credential(account_id, &cred);
-                log::warn!("{} ({}) 身份补全失败: {error}", p.id(), account_id);
-            }
-        }
-    }
-    let mut snapshot = match p.fetch(&cred).await {
-        Ok(snap) if snap.status == HealthStatus::AuthExpired => {
-            log::info!("{} ({}) 凭证过期，尝试刷新", p.id(), account_id);
-            match p.refresh(&cred).await {
-                Ok(Some(new_cred)) => {
-                    // 刷新成功：存新凭证，重新抓取
-                    if let Err(e) = store::save_credential(account_id, &new_cred) {
-                        log::warn!("{} ({}) 刷新后凭证保存失败: {e}", p.id(), account_id);
-                    }
-                    match p.fetch(&new_cred).await {
-                        Ok(snap2) => {
-                            log::info!("{} ({}) 刷新后抓取成功", p.id(), account_id);
-                            snap2
-                        }
-                        Err(e) => {
-                            log::warn!("{} ({}) 刷新后仍失败: {e}", p.id(), account_id);
-                            return Err(format!("刷新后抓取失败: {e}"));
-                        }
-                    }
-                }
-                _ => {
-                    log::warn!("{} ({}) 刷新失败，需重新授权", p.id(), account_id);
-                    snap // 保留 AuthExpired 快照，让前端提示重新授权
-                }
-            }
-        }
-        Ok(snap) => {
-            log::info!("{} ({}) 抓取成功", p.id(), account_id);
-            snap
-        }
-        Err(e) => {
-            log::warn!("{} ({}) 抓取失败: {e}", p.id(), account_id);
-            return Err(e.to_string());
-        }
-    };
-    snapshot.account_id = account_id.to_string();
-    if snapshot.account_label.is_none() {
-        snapshot.account_label = account_label_from_credential(&cred);
-    }
-    Ok(snapshot)
+    mut snapshot: ProviderSnapshot,
+) {
+    snapshot.account_id = account_id.to_owned();
+    cache
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(account_id.to_owned(), Arc::new(snapshot));
 }
 
-/// 对所有已配置凭证的 provider 做一次全量抓取（并发），写入内存缓存。
-/// 单个 provider 失败不影响其他；失败时保留旧数据并标记 NetworkError + last_error。
-/// 完成后调用 `notify` 通知平台层刷新前端。
-async fn fetch_all(cache: &Snapshots, notify: &(dyn Fn() + Send + Sync)) {
+/// Runs under the store's revision guard. The cache comparison also protects a
+/// newer publication of the same revision while an earlier read was in flight.
+fn publish_refresh_failure(
+    cache: &Snapshots,
+    account_id: &str,
+    observed: Option<&Arc<ProviderSnapshot>>,
+    mut failure: ProviderSnapshot,
+) {
+    let mut map = cache.write().unwrap_or_else(|poison| poison.into_inner());
+    match (map.get_mut(account_id), observed) {
+        (None, None) => {
+            failure.account_id = account_id.to_owned();
+            map.insert(account_id.to_owned(), Arc::new(failure));
+        }
+        (Some(current), Some(previous)) if Arc::ptr_eq(current, previous) => {
+            if failure.status == HealthStatus::NetworkError {
+                let current = Arc::make_mut(current);
+                current.status = failure.status;
+                current.last_error = failure.last_error;
+            } else {
+                failure.account_id = account_id.to_owned();
+                *current = Arc::new(failure);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Storage errors may prevent checking the encrypted slot revision. Mark only the
+/// exact cache publication observed before the operation. A reauthorization,
+/// newer publication or deletion wins even when the store is unreadable.
+fn mark_stale(
+    cache: &Snapshots,
+    account_id: &str,
+    observed: &Arc<ProviderSnapshot>,
+    error: String,
+) {
+    let mut map = cache.write().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(current) = map
+        .get_mut(account_id)
+        .filter(|current| Arc::ptr_eq(current, observed))
+    {
+        let current = Arc::make_mut(current);
+        current.status = HealthStatus::NetworkError;
+        current.last_error = Some(error);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StoreFailure {
+    Read,
+    Write,
+}
+
+impl StoreFailure {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Read => "无法读取账户凭证，请稍后重试",
+            Self::Write => "无法保存更新后的账户凭证，请稍后重试",
+        }
+    }
+}
+
+/// Provider errors are not trusted text. Preserve useful protocol categories
+/// without including URLs, response bodies or arbitrary error messages.
+fn safe_request_error(action: &str, error: &anyhow::Error) -> String {
+    if let Some(error) = error.downcast_ref::<reqwest::Error>() {
+        if let Some(status) = error.status() {
+            return format!("{action}失败（HTTP {}）", status.as_u16());
+        }
+        if error.is_timeout() {
+            return format!("{action}超时");
+        }
+        if error.is_connect() {
+            return format!("{action}连接失败");
+        }
+    }
+    format!("{action}失败，请稍后重试")
+}
+
+pub(crate) fn delete_account(cache: &Snapshots, account_id: &str) -> anyhow::Result<()> {
+    store::delete_and_then(account_id, || {
+        cache
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(account_id);
+    })
+}
+
+/// Refresh follows a single encrypted slot revision. Deletion and reauthorization
+/// can win at any await point without stale credential writes or card resurrection.
+pub(crate) async fn fetch_one(
+    cache: &Snapshots,
+    provider: &dyn providers::Provider,
+    account_id: &str,
+    observed: Option<Arc<ProviderSnapshot>>,
+) {
+    if let Err(failure) = refresh_account(cache, provider, account_id, observed.as_ref()).await {
+        let message = failure.message();
+        log::warn!("{} ({account_id}) {message}", provider.id());
+        if let Some(observed) = observed.as_ref() {
+            mark_stale(cache, account_id, observed, message.into());
+        }
+    }
+}
+
+async fn refresh_account(
+    cache: &Snapshots,
+    p: &dyn providers::Provider,
+    account_id: &str,
+    observed: Option<&Arc<ProviderSnapshot>>,
+) -> Result<(), StoreFailure> {
+    let Some(mut current) = store::load_versioned(account_id).map_err(|_| StoreFailure::Read)?
+    else {
+        return Ok(());
+    };
+    let now = chrono::Utc::now().timestamp();
+    if needs_identity_refresh(p.id(), &current.credential, now) {
+        let mut updated = match p.refresh(&current.credential).await {
+            Ok(Some(updated)) => updated,
+            Ok(None) => current.credential,
+            Err(error) => {
+                let message = safe_request_error("身份补全", &error);
+                log::warn!("{} ({account_id}) {message}", p.id());
+                current.credential
+            }
+        };
+        mark_identity_refresh_attempt(&mut updated, now);
+        let Some(revision) = store::save_if_current(account_id, current.revision, &updated)
+            .map_err(|_| StoreFailure::Write)?
+        else {
+            return Ok(());
+        };
+        current = store::VersionedCredential {
+            credential: updated,
+            revision,
+        };
+    }
+
+    let mut result = p.fetch(&current.credential).await;
+    if let Ok(snapshot) = &mut result {
+        if snapshot.status == HealthStatus::AuthExpired {
+            match p.refresh(&current.credential).await {
+                Ok(Some(updated)) => {
+                    let Some(revision) =
+                        store::save_if_current(account_id, current.revision, &updated)
+                            .map_err(|_| StoreFailure::Write)?
+                    else {
+                        return Ok(());
+                    };
+                    result = p.fetch(&updated).await;
+                    current = store::VersionedCredential {
+                        credential: updated,
+                        revision,
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let message = safe_request_error("续期", &error);
+                    log::warn!("{} ({account_id}) {message}", p.id());
+                    snapshot.last_error = Some(message);
+                }
+            }
+        }
+    }
+    store::with_current(account_id, current.revision, || match result {
+        Ok(mut snapshot) => {
+            if snapshot.account_label.is_none() && p.browser_login().is_none() {
+                snapshot.account_label = account_label_from_credential(&current.credential);
+            }
+            if matches!(
+                snapshot.status,
+                HealthStatus::AuthExpired
+                    | HealthStatus::PermissionDenied
+                    | HealthStatus::NetworkError
+            ) {
+                publish_refresh_failure(cache, account_id, observed, snapshot);
+            } else {
+                publish_snapshot(cache, account_id, snapshot);
+            }
+        }
+        Err(error) => {
+            let message = safe_request_error("额度刷新", &error);
+            log::warn!("{} ({account_id}) {message}", p.id());
+            publish_refresh_failure(
+                cache,
+                account_id,
+                observed,
+                ProviderSnapshot {
+                    account_id: String::new(),
+                    account_label: None,
+                    provider_id: p.id().into(),
+                    display_name: p.display_name().into(),
+                    plan_name: None,
+                    billing: p.billing_mode(),
+                    balance: None,
+                    credits: None,
+                    windows: Vec::new(),
+                    fidelity: providers::Fidelity::Partial,
+                    status: HealthStatus::NetworkError,
+                    fetched_at: 0,
+                    last_error: Some(message),
+                },
+            );
+        }
+    })
+    .map_err(|_| StoreFailure::Read)?;
+    Ok(())
+}
+
+/// One iteration of the scheduler, also used by the isolated integration harness.
+pub(crate) async fn refresh_once(cache: &Snapshots) {
+    let mut observed = cache
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    let accounts = match store::configured_accounts_strict(|id| observed.contains_key(id)) {
+        Ok(accounts) => accounts,
+        Err(_) => {
+            let message = StoreFailure::Read.message();
+            log::warn!("{message}");
+            for (account_id, previous) in observed {
+                mark_stale(cache, &account_id, &previous, message.into());
+            }
+            return;
+        }
+    };
     let providers = providers::registry();
     let mut set = tokio::task::JoinSet::new();
-    for account in store::configured_accounts() {
-        let Some(p) = providers
+    for account in accounts {
+        let Some(provider) = providers
             .iter()
             .find(|p| p.id() == account.provider_id)
             .cloned()
@@ -174,29 +337,17 @@ async fn fetch_all(cache: &Snapshots, notify: &(dyn Fn() + Send + Sync)) {
             log::warn!("{}: 未知 provider，跳过抓取", account.account_id);
             continue;
         };
+        let cache = cache.clone();
+        let previous = observed.remove(&account.account_id);
         set.spawn(async move {
-            let account_id = account.account_id;
-            let result = fetch_one(&p, &account_id).await;
-            (account_id, result)
+            fetch_one(&cache, provider.as_ref(), &account.account_id, previous).await;
         });
     }
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok((id, Ok(snap))) => {
-                cache.write().unwrap().insert(id.to_string(), snap);
-            }
-            Ok((id, Err(err))) => {
-                log::warn!("{id} 刷新失败: {err}");
-                let mut cache = cache.write().unwrap();
-                if let Some(old) = cache.get_mut(&id) {
-                    old.status = HealthStatus::NetworkError;
-                    old.last_error = Some(err);
-                }
-            }
-            Err(e) => log::error!("provider 任务 panic: {e}"),
+    while let Some(result) = set.join_next().await {
+        if result.is_err() {
+            log::error!("账户刷新任务未正常结束");
         }
     }
-    notify();
 }
 
 /// 启动调度循环：先抓一次，然后按间隔 / 立即刷新信号持续工作。
@@ -205,7 +356,8 @@ pub async fn run(cache: Snapshots, ctl: SchedulerCtl, notify: impl Fn() + Send +
     let notify_ref: &(dyn Fn() + Send + Sync) = &notify;
 
     // 启动即先抓一次，避免首屏空等一个周期
-    fetch_all(&cache, notify_ref).await;
+    refresh_once(&cache).await;
+    notify_ref();
 
     loop {
         let interval_secs = *interval_rx.borrow();
@@ -215,12 +367,14 @@ pub async fn run(cache: Snapshots, ctl: SchedulerCtl, notify: impl Fn() + Send +
         tokio::select! {
             // 后台间隔到点
             _ = &mut sleep => {
-                fetch_all(&cache, notify_ref).await;
+                refresh_once(&cache).await;
+                notify_ref();
             }
             // 面板触发立即刷新
             _ = ctl.refresh_now.notified() => {
                 log::info!("面板触发立即刷新");
-                fetch_all(&cache, notify_ref).await;
+                refresh_once(&cache).await;
+                notify_ref();
             }
             // 间隔被修改：立即采用新值进入下一轮（不强制抓取）
             _ = interval_rx.changed() => {

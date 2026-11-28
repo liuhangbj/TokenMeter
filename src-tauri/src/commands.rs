@@ -3,6 +3,7 @@
 //! 只做参数组装与平台副作用（开机启动、窗口操作），
 //! 业务逻辑全部在 `crate::core`，平台差异在 `crate::platform`。
 
+use crate::core::browser_auth::{BrowserAuth, FormAttempt, Proof};
 use crate::core::oauth_codex;
 use crate::core::oauth_device;
 use crate::core::oauth_google;
@@ -19,6 +20,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(not(feature = "workbuddy-desktop-qa"))]
 use tauri_plugin_autostart::ManagerExt as _;
 
 static SETTINGS_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -54,11 +56,20 @@ pub struct AddableVendor {
 /// 前端只消费 AccountCardModel，不再判断具体供应商。
 #[tauri::command]
 pub fn get_account_cards(cache: State<Snapshots>) -> Vec<AccountCardModel> {
-    let snapshots = cache.read().unwrap().values().cloned().collect::<Vec<_>>();
+    #[cfg(feature = "workbuddy-desktop-qa-synthetic")]
+    if let Some(scene) = crate::core::desktop_qa::fixture_scene() {
+        return scene.cards(chrono::Utc::now().timestamp());
+    }
+    let snapshots = cache
+        .read()
+        .unwrap()
+        .values()
+        .map(|snapshot| snapshot.as_ref().clone())
+        .collect::<Vec<_>>();
     account_cards_from_snapshots(&snapshots)
 }
 
-fn account_cards_from_snapshots(
+pub(crate) fn account_cards_from_snapshots(
     snapshots: &[crate::core::providers::ProviderSnapshot],
 ) -> Vec<AccountCardModel> {
     let registry = providers::registry();
@@ -122,8 +133,28 @@ pub fn on_panel_open(ctl: State<SchedulerCtl>) {
 /// 调试钩子查询：TOKENMETER_AUTO_PANEL=1 时返回 true。
 /// 前端挂载后主动拉取（pull），避免后端 emit 早于前端监听器注册造成的事件丢失。
 #[tauri::command]
+#[cfg(not(feature = "workbuddy-desktop-qa"))]
 pub fn debug_auto_panel() -> bool {
     std::env::var("TOKENMETER_AUTO_PANEL").as_deref() == Ok("1")
+}
+
+#[tauri::command]
+#[cfg(feature = "workbuddy-desktop-qa")]
+pub fn debug_auto_panel(app: AppHandle, window: tauri::WebviewWindow) -> bool {
+    use crate::core::desktop_qa::{request_initial_panel, PanelMode};
+
+    if window.label() != "popover" {
+        return false;
+    }
+    if let Some(mode) = request_initial_panel() {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || match mode {
+            PanelMode::Observe => crate::platform::desktop_qa::observe_existing_panel(&handle),
+            PanelMode::Stable => crate::platform::tray::show_panel_on_primary_monitor(&handle),
+            PanelMode::Normal => {}
+        });
+    }
+    false
 }
 
 /// 读取设置（core 层文件存储）。
@@ -360,9 +391,17 @@ pub fn open_external(url: String) -> Result<(), String> {
 
 /// 应用开机启动设置到系统（登录项/注册表）。
 fn apply_autostart(app: &AppHandle, enable: bool) -> Result<(), String> {
-    let mgr = app.autolaunch();
-    let res = if enable { mgr.enable() } else { mgr.disable() };
-    res.map_err(|e| e.to_string())
+    #[cfg(feature = "workbuddy-desktop-qa")]
+    {
+        let _ = (app, enable);
+        Err("WorkBuddy 桌面 QA 已关闭开机启动".into())
+    }
+    #[cfg(not(feature = "workbuddy-desktop-qa"))]
+    {
+        let mgr = app.autolaunch();
+        let res = if enable { mgr.enable() } else { mgr.disable() };
+        res.map_err(|e| e.to_string())
+    }
 }
 
 /// 保存 API Key / CloudSecret 类凭证：组装 Credential → 加密存储 → 立即 fetch 验证。
@@ -373,24 +412,52 @@ pub async fn save_api_key_provider(
     provider_id: String,
     fields: HashMap<String, String>,
 ) -> Result<(), String> {
-    let providers = providers::registry();
-    let p = providers
-        .iter()
-        .find(|p| p.id() == provider_id)
-        .ok_or_else(|| format!("未知 provider: {provider_id}"))?;
-
-    let data = serde_json::to_value(&fields).map_err(|e| e.to_string())?;
-    let cred = Credential { data };
-
-    // 先验证凭证可用（真实抓取一次），失败则不落盘
-    p.fetch(&cred)
-        .await
-        .map_err(|e| format!("凭证验证失败：{e}"))?;
-
-    store::create_credential(&provider_id, &cred).map_err(|e| e.to_string())?;
+    save_new_key_account(&provider_id, fields).await?;
     ctl.trigger_refresh(); // 立即刷新面板数据
     let _ = app; // 保留句柄（未来可用于其他副作用）
     Ok(())
+}
+
+fn provider_for_new_account(provider_id: &str) -> Result<std::sync::Arc<dyn Provider>, String> {
+    providers::addable_registry()
+        .into_iter()
+        .find(|provider| provider.id() == provider_id)
+        .ok_or_else(|| "该供应商暂不支持新增账户".into())
+}
+
+async fn save_new_key_account(
+    provider_id: &str,
+    fields: HashMap<String, String>,
+) -> Result<String, String> {
+    let provider = provider_for_new_account(provider_id)?;
+    if provider.browser_login().is_some() {
+        return Err("请使用该供应商的浏览器授权入口".into());
+    }
+    save_validated_key(provider.as_ref(), fields).await
+}
+
+pub(crate) async fn save_validated_key(
+    provider: &dyn providers::Provider,
+    fields: HashMap<String, String>,
+) -> Result<String, String> {
+    let scope = provider.credential_read_scope();
+    let credential = match scope {
+        Some(scope) => scope.prepare(&fields).map_err(|e| e.to_string())?,
+        None => Credential {
+            data: serde_json::to_value(&fields).map_err(|e| e.to_string())?,
+        },
+    };
+
+    // Validate a real read before creating the encrypted account slot.
+    provider
+        .validate_key(&credential)
+        .await
+        .map_err(|e| format!("凭证验证失败：{e}"))?;
+    match scope {
+        Some(scope) => store::create_scoped_credential(provider.id(), scope, &credential),
+        None => store::create_credential(provider.id(), &credential),
+    }
+    .map_err(|e| e.to_string())
 }
 
 /// 探测本机 CLI 凭证（Codex ~/.codex/auth.json、Kimi ~/.kimi/...），命中则一键导入。
@@ -399,17 +466,19 @@ pub async fn import_local_credential(
     ctl: State<'_, SchedulerCtl>,
     provider_id: String,
 ) -> Result<bool, String> {
-    let providers = providers::registry();
-    let p = providers
-        .iter()
-        .find(|p| p.id() == provider_id)
-        .ok_or_else(|| format!("未知 provider: {provider_id}"))?;
+    let imported = import_new_account_credential(&provider_id).await?;
+    if imported {
+        ctl.trigger_refresh();
+    }
+    Ok(imported)
+}
 
-    match p.detect_local().await {
+async fn import_new_account_credential(provider_id: &str) -> Result<bool, String> {
+    let provider = provider_for_new_account(provider_id)?;
+    match provider.detect_local().await {
         Some(cred) => {
-            let cred = validate_or_refresh_local_credential(p.as_ref(), cred).await?;
-            store::create_credential(&provider_id, &cred).map_err(|e| e.to_string())?;
-            ctl.trigger_refresh();
+            let cred = validate_or_refresh_local_credential(provider.as_ref(), cred).await?;
+            store::create_credential(provider_id, &cred).map_err(|e| e.to_string())?;
             Ok(true)
         }
         None => Ok(false),
@@ -569,6 +638,70 @@ async fn validate_and_store_oauth(
     Ok(())
 }
 
+#[tauri::command]
+pub fn browser_auth_prepare(
+    auth: State<'_, BrowserAuth>,
+    provider_id: String,
+    form: FormAttempt,
+    account_id: Option<String>,
+) -> Result<String, String> {
+    #[cfg(feature = "workbuddy-desktop-qa-synthetic")]
+    if crate::core::desktop_qa::fixture_scene().is_some() {
+        return Err("固定合成场景仅用于展示".into());
+    }
+    auth.prepare(&provider_id, &form, account_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn browser_auth_begin(
+    auth: State<'_, BrowserAuth>,
+    app: AppHandle,
+    proof: Proof,
+) -> Result<String, String> {
+    #[cfg(not(feature = "workbuddy-desktop-qa"))]
+    return auth
+        .begin_with(&proof, || async move {
+            Ok(|url| crate::platform::open_private_browser(app, url))
+        })
+        .await
+        .map(|()| String::new())
+        .map_err(|error| error.to_string());
+
+    #[cfg(feature = "workbuddy-desktop-qa")]
+    {
+        let _ = app;
+        auth.begin_with(&proof, || async {
+            let opener = crate::platform::desktop_qa::BrowserOpener::prepare().await?;
+            Ok(|url| opener.dispatch(url))
+        })
+        .await
+        // The renderer receives an acknowledgement, never the official URL or state.
+        .map(|()| String::new())
+        .map_err(|error| error.to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn browser_auth_finish(
+    auth: State<'_, BrowserAuth>,
+    cache: State<'_, Snapshots>,
+    app: AppHandle,
+    proof: Proof,
+) -> Result<String, String> {
+    let id = auth
+        .finish(&proof, &cache)
+        .await
+        .map_err(|error| error.to_string())?;
+    let _ = app.emit("snapshots-updated", ());
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn browser_auth_cancel(auth: State<'_, BrowserAuth>, form: FormAttempt) -> Result<(), String> {
+    auth.cancel(&form).map_err(|error| error.to_string())
+}
+
 /// 移除一个已配置账号：删除该账号的加密凭证 + 清掉对应内存快照。
 #[tauri::command]
 pub fn remove_provider(
@@ -576,8 +709,11 @@ pub fn remove_provider(
     cache: State<'_, Snapshots>,
     account_id: String,
 ) -> Result<(), String> {
-    store::delete_credential(&account_id).map_err(|e| e.to_string())?;
-    cache.write().unwrap().remove(&account_id);
+    #[cfg(feature = "workbuddy-desktop-qa-synthetic")]
+    if crate::core::desktop_qa::fixture_scene().is_some() {
+        return Err("固定合成场景仅用于展示".into());
+    }
+    crate::core::scheduler::delete_account(&cache, &account_id).map_err(|e| e.to_string())?;
     let _guard = match settings_write_lock() {
         Ok(guard) => guard,
         Err(error) => {
@@ -682,6 +818,7 @@ mod tests {
                 plan_name: None,
                 billing: BillingMode::Subscription,
                 balance: None,
+                credits: None,
                 windows: vec![],
                 fidelity: Fidelity::Exact,
                 status: if fresh {
@@ -698,7 +835,15 @@ mod tests {
     #[test]
     fn addable_providers_are_nonempty_and_serializable() {
         let list = list_addable_providers();
-        assert_eq!(list.len(), 15, "应返回 15 个可添加 provider");
+        assert_eq!(
+            list.len(),
+            if cfg!(feature = "workbuddy-cn-personal-qa") {
+                16
+            } else {
+                17
+            },
+            "默认测试另保留一个国际合成入口"
+        );
         assert_eq!(list[0].vendor.id, "openai");
         assert_eq!(list[0].account_type, AddAccountType::Plan);
         assert_eq!(list[0].product_name, "Codex 套餐");
@@ -720,6 +865,20 @@ mod tests {
         assert_eq!(vendor_counts.get("google"), Some(&1));
         assert_eq!(vendor_counts.get("volcengine"), Some(&1));
         assert_eq!(vendor_counts.get("siliconflow"), Some(&1));
+        assert_eq!(
+            vendor_counts.get("workbuddy"),
+            Some(&if cfg!(feature = "workbuddy-cn-personal-qa") {
+                1
+            } else {
+                2
+            })
+        );
+        assert!(list
+            .iter()
+            .filter(|p| p.vendor.id == "workbuddy")
+            .all(
+                |p| matches!(p.auth_spec, AuthSpec::BrowserPoll { .. }) && !p.supports_local_import
+            ));
         for vendor_id in ["anthropic", "glm", "minimax"] {
             let account_types = list
                 .iter()
@@ -768,6 +927,63 @@ mod tests {
         assert_eq!(provider.fetches.load(Ordering::Relaxed), 2);
     }
 
+    #[tokio::test]
+    async fn hidden_and_unknown_accounts_are_rejected_before_add_or_import() {
+        let isolated = crate::s1_synthetic_tests::Isolation::new().await;
+        let mut unavailable = providers::registry()
+            .into_iter()
+            .filter(|provider| !provider.enabled())
+            .map(|provider| provider.id())
+            .collect::<Vec<_>>();
+        assert!(unavailable.contains(&"tencent_tokenhub"));
+        unavailable.push("unknown-provider");
+        for id in unavailable {
+            assert_eq!(
+                save_new_key_account(id, HashMap::new()).await.unwrap_err(),
+                "该供应商暂不支持新增账户",
+                "{id}"
+            );
+            assert_eq!(
+                import_new_account_credential(id).await.unwrap_err(),
+                "该供应商暂不支持新增账户",
+                "{id}"
+            );
+        }
+        assert!(isolated.path.path().read_dir().unwrap().next().is_none());
+        assert_eq!(
+            provider_for_new_account("deepseek")
+                .unwrap_or_else(|e| panic!("{e}"))
+                .id(),
+            "deepseek"
+        );
+        assert!(provider_for_new_account("gemini")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .supports_local_import());
+        assert!(provider_for_new_account("codex").is_ok());
+    }
+
+    #[tokio::test]
+    async fn hidden_legacy_account_still_refreshes_degraded_and_can_be_removed() {
+        let _isolated = crate::s1_synthetic_tests::Isolation::new().await;
+        let provider_id = "tencent_tokenhub";
+        let account_id = store::create_credential(
+            provider_id,
+            &Credential {
+                data: serde_json::json!({ "region": "ap-guangzhou" }),
+            },
+        )
+        .unwrap();
+        let snapshots = Snapshots::default();
+        crate::core::scheduler::refresh_once(&snapshots).await;
+        assert_eq!(
+            snapshots.read().unwrap()[&account_id].status,
+            HealthStatus::Degraded
+        );
+        crate::core::scheduler::delete_account(&snapshots, &account_id).unwrap();
+        assert!(snapshots.read().unwrap().is_empty());
+        assert!(store::configured_accounts().is_empty());
+    }
+
     #[test]
     fn latest_snapshot_plan_replaces_previous_card_tier() {
         fn codex_snapshot(plan_name: &str, fetched_at: i64) -> ProviderSnapshot {
@@ -779,6 +995,7 @@ mod tests {
                 plan_name: Some(plan_name.into()),
                 billing: BillingMode::Subscription,
                 balance: None,
+                credits: None,
                 windows: vec![],
                 fidelity: Fidelity::Partial,
                 status: HealthStatus::Degraded,

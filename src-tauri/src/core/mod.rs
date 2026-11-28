@@ -9,6 +9,9 @@
 //!
 //! 平台差异（托盘、窗口事件、系统浏览器、Dock 策略）全部收敛在 `crate::platform`。
 
+pub(crate) mod browser_auth;
+#[cfg(feature = "workbuddy-desktop-qa")]
+pub(crate) mod desktop_qa;
 pub mod oauth_codex;
 pub mod oauth_device;
 pub mod oauth_google;
@@ -18,3 +21,4 @@ pub mod scheduler;
 pub mod scheduler_ctl;
 pub mod settings;
 pub mod store;
+pub(crate) mod workbuddy;

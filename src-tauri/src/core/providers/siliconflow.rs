@@ -148,6 +148,7 @@ impl Provider for SiliconFlowProvider {
                 plan_name: None,
                 billing: BillingMode::PayAsYouGo,
                 balance: None,
+                credits: None,
                 windows: vec![],
                 fidelity: Fidelity::Partial,
                 status: HealthStatus::Degraded,
@@ -207,6 +208,7 @@ impl Provider for SiliconFlowProvider {
                 currency: currency.into(),
                 available,
             }),
+            credits: None,
             windows: vec![],
             fidelity: Fidelity::Exact,
             status: if available {

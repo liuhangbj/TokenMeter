@@ -25,6 +25,7 @@ export function SettingsPanel() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [options, setOptions] = useState<number[]>([]);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(false);
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const [updateState, setUpdateState] = useState<UpdateState>({ kind: "idle" });
 
@@ -42,6 +43,7 @@ export function SettingsPanel() {
 
   const update = async (patch: Partial<Settings>) => {
     if (!settings) return;
+    setSaveError(false);
     const previous = settings;
     const next = { ...settings, ...patch };
     if (patch.theme || patch.appearance) {
@@ -60,6 +62,7 @@ export function SettingsPanel() {
       setSettings(saved);
     } catch (e) {
       console.error("保存设置失败", e);
+      setSaveError(true);
       applyTheme(previous.theme, previous.appearance);
       setSettings(previous);
     } finally {
@@ -186,6 +189,8 @@ export function SettingsPanel() {
           ))}
         </select>
       </label>
+
+      {saveError && <div className="settings-save-error" role="alert">设置未能保存，请重试。</div>}
 
       <div className="settings-update-row">
         <div className="settings-version">

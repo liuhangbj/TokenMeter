@@ -5,6 +5,7 @@ export type QuotaUnit =
   | "Percent"
   | "Requests"
   | "Tokens"
+  | "Credits"
   | { Currency: string };
 
 export interface BrandStyle {
@@ -30,13 +31,17 @@ export interface BalanceCardItem {
   label: string;
   value: number | null;
   unit: QuotaUnit;
+  exact_decimal?: string;
+  expires_at?: number;
 }
 
 export type CardItem = QuotaCardItem | BalanceCardItem;
 
 export type HealthStatus =
   | "Ok"
+  | "Unknown"
   | "AuthExpired"
+  | "PermissionDenied"
   | "Degraded"
   | "Exhausted"
   | "NetworkError";
@@ -44,6 +49,7 @@ export type HealthStatus =
 export interface AccountCardModel {
   account_id: string;
   account_label: string | null;
+  query_scope?: "credential";
   provider: {
     id: string;
     name: string;
@@ -57,6 +63,7 @@ export interface AccountCardModel {
   primary: {
     label: string;
     value: number | null;
+    exact_decimal?: string;
     unit: QuotaUnit | null;
     health_used_percent: number | null;
   };
@@ -64,6 +71,7 @@ export interface AccountCardModel {
   status: HealthStatus;
   fetched_at: number;
   last_error: string | null;
+  can_reauthorize?: boolean;
 }
 
 // ---------- 添加供应商向导的认证规格 ----------
@@ -79,6 +87,7 @@ export interface AuthField {
 
 export type AuthSpec =
   | { kind: "oauth"; authorize_url: string; token_url: string; client_id: string; scopes: string[]; pkce: boolean }
+  | { kind: "browser_poll"; hint: string }
   | { kind: "api_key"; fields: AuthField[]; hint: string }
   | { kind: "cloud_secret"; fields: AuthField[] }
   | { kind: "hybrid"; primary: AuthSpec; fallback: AuthSpec };

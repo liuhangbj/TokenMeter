@@ -133,6 +133,7 @@ impl Provider for MoonshotProvider {
                 currency: currency.to_string(),
                 available: resp.data.available_balance > 0.0,
             }),
+            credits: None,
             windows: vec![], // 无用量接口；不做消耗统计，仅实时余额
             fidelity: Fidelity::Exact,
             status: if resp.data.available_balance > 0.0 {

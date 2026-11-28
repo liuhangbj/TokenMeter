@@ -5,8 +5,8 @@
 //! `CardItem::Quota` 与 `CardItem::Balance`，不再感知具体供应商。
 
 use super::{
-    Balance, BillingMode, Brand, HealthStatus, ProviderSnapshot, QuotaUnit, QuotaWindow,
-    WindowPeriod,
+    Balance, BillingMode, Brand, ExactDecimal, HealthStatus, ProviderSnapshot, QuotaUnit,
+    QuotaWindow, WindowPeriod,
 };
 use serde::Serialize;
 
@@ -106,6 +106,90 @@ impl Brand {
                 accent_dark: "#62a4ff",
                 accent_alt_dark: "#31d5cf",
             },
+            Brand::Xai => BrandStyle {
+                key: "xai",
+                accent_light: "#30313b",
+                accent_alt_light: "#596276",
+                accent_dark: "#d9dce8",
+                accent_alt_dark: "#aebcd5",
+            },
+            Brand::Qoder => BrandStyle {
+                key: "qoder",
+                accent_light: "#663aba",
+                accent_alt_light: "#8450d2",
+                accent_dark: "#caadff",
+                accent_alt_dark: "#9e79ee",
+            },
+            Brand::Cline => BrandStyle {
+                key: "cline",
+                accent_light: "#245c4b",
+                accent_alt_light: "#52815c",
+                accent_dark: "#86d4a1",
+                accent_alt_dark: "#71b08a",
+            },
+            Brand::OpenCode => BrandStyle {
+                key: "opencode",
+                accent_light: "#65422b",
+                accent_alt_light: "#976748",
+                accent_dark: "#e9bd91",
+                accent_alt_dark: "#bd8d66",
+            },
+            Brand::Ollama => BrandStyle {
+                key: "ollama",
+                accent_light: "#494a50",
+                accent_alt_light: "#696a74",
+                accent_dark: "#dfdfe3",
+                accent_alt_dark: "#a9a9bd",
+            },
+            Brand::GitHubCopilot => BrandStyle {
+                key: "github-copilot",
+                accent_light: "#3458ab",
+                accent_alt_light: "#657bc4",
+                accent_dark: "#95b5ff",
+                accent_alt_dark: "#778dd8",
+            },
+            Brand::Cursor => BrandStyle {
+                key: "cursor",
+                accent_light: "#342952",
+                accent_alt_light: "#513966",
+                accent_dark: "#d2b6f2",
+                accent_alt_dark: "#ad91d4",
+            },
+            Brand::Kiro => BrandStyle {
+                key: "kiro",
+                accent_light: "#552ca1",
+                accent_alt_light: "#6e4baf",
+                accent_dark: "#c5a3ff",
+                accent_alt_dark: "#b38df1",
+            },
+            Brand::Antigravity => BrandStyle {
+                key: "antigravity",
+                accent_light: "#1b5ea8",
+                accent_alt_light: "#3e6a35",
+                accent_dark: "#84bdff",
+                accent_alt_dark: "#91d496",
+            },
+            Brand::Muse => BrandStyle {
+                key: "muse",
+                accent_light: "#185eb8",
+                accent_alt_light: "#424baf",
+                accent_dark: "#79b1ff",
+                accent_alt_dark: "#9da3ff",
+            },
+            Brand::Bailian => BrandStyle {
+                key: "bailian",
+                accent_light: "#af4409",
+                accent_alt_light: "#b7500e",
+                accent_dark: "#ff9864",
+                accent_alt_dark: "#f8ac78",
+            },
+            Brand::WorkBuddy => BrandStyle {
+                key: "workbuddy",
+                accent_light: "#1d64c4",
+                accent_alt_light: "#007a7d",
+                accent_dark: "#78b6ff",
+                accent_alt_dark: "#53d8d5",
+            },
         }
     }
 }
@@ -129,6 +213,8 @@ pub struct CardPlan {
 pub struct CardPrimary {
     pub label: String,
     pub value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_decimal: Option<ExactDecimal>,
     pub unit: Option<QuotaUnit>,
     /// 状态点与默认排序使用的“已使用比例”，与主值的剩余比例分开。
     pub health_used_percent: Option<f64>,
@@ -149,13 +235,25 @@ pub enum CardItem {
         label: String,
         value: Option<f64>,
         unit: QuotaUnit,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exact_decimal: Option<ExactDecimal>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryScope {
+    Credential,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountCardModel {
     pub account_id: String,
     pub account_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_scope: Option<QueryScope>,
     pub provider: CardProvider,
     pub plan: Option<CardPlan>,
     pub primary: CardPrimary,
@@ -163,6 +261,8 @@ pub struct AccountCardModel {
     pub status: HealthStatus,
     pub fetched_at: i64,
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_reauthorize: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -199,9 +299,13 @@ pub enum PrimaryWindowSelection {
 #[derive(Debug, Clone, Copy)]
 pub struct CardConfig {
     pub detail_url: Option<&'static str>,
+    pub query_scope: Option<QueryScope>,
     pub balance_role: BalanceRole,
     pub currency_window_role: CurrencyWindowRole,
     pub primary_window: PrimaryWindowSelection,
+    /// Keep independently known quota fields in quota rows and select the
+    /// primary only from windows with measured usage.
+    pub show_partial_quota_windows: bool,
 }
 
 impl CardConfig {
@@ -215,9 +319,11 @@ impl CardConfig {
         };
         Self {
             detail_url: None,
+            query_scope: None,
             balance_role,
             currency_window_role: CurrencyWindowRole::Standard,
             primary_window: PrimaryWindowSelection::HighestPeriod,
+            show_partial_quota_windows: false,
         }
     }
 }
@@ -263,14 +369,13 @@ fn period_priority(period: WindowPeriod) -> i32 {
     }
 }
 
-fn primary_window(
-    snapshot: &ProviderSnapshot,
-    selection: PrimaryWindowSelection,
-) -> Option<&QuotaWindow> {
+fn primary_window(snapshot: &ProviderSnapshot, config: CardConfig) -> Option<&QuotaWindow> {
+    let selection = config.primary_window;
     let candidates = snapshot
         .windows
         .iter()
         .filter(|window| window.limit.is_some_and(|limit| limit > 0.0))
+        .filter(|window| !config.show_partial_quota_windows || usage_percent(window).is_some())
         .filter(|window| {
             !matches!(selection, PrimaryWindowSelection::HighestNonCurrency)
                 || !is_currency(&window.unit)
@@ -299,13 +404,28 @@ fn primary_currency_value(snapshot: &ProviderSnapshot) -> Option<&QuotaWindow> {
 }
 
 fn primary_metric(snapshot: &ProviderSnapshot, config: CardConfig) -> CardPrimary {
+    if let Some((primary, amount)) = snapshot
+        .credits
+        .as_ref()
+        .and_then(|credits| credits.primary.as_ref())
+        .and_then(|primary| primary.amount.as_ref().map(|amount| (primary, amount)))
+    {
+        return CardPrimary {
+            label: primary.label.clone(),
+            value: None,
+            exact_decimal: Some(amount.clone()),
+            unit: Some(QuotaUnit::Credits),
+            health_used_percent: None,
+        };
+    }
     match snapshot.billing {
         BillingMode::Subscription => {
-            let Some(window) = primary_window(snapshot, config.primary_window) else {
+            let Some(window) = primary_window(snapshot, config) else {
                 return CardPrimary {
                     label: "未提供额度余量".into(),
                     value: None,
                     unit: None,
+                    exact_decimal: None,
                     health_used_percent: None,
                 };
             };
@@ -321,6 +441,7 @@ fn primary_metric(snapshot: &ProviderSnapshot, config: CardConfig) -> CardPrimar
                 label: format!("{}余量", window.label),
                 value,
                 unit,
+                exact_decimal: None,
                 health_used_percent: usage_percent(window),
             }
         }
@@ -334,6 +455,7 @@ fn primary_metric(snapshot: &ProviderSnapshot, config: CardConfig) -> CardPrimar
                 .into(),
                 value: Some(balance.total),
                 unit: Some(QuotaUnit::Currency(balance.currency.clone())),
+                exact_decimal: None,
                 health_used_percent: None,
             },
             None => match primary_currency_value(snapshot) {
@@ -341,12 +463,14 @@ fn primary_metric(snapshot: &ProviderSnapshot, config: CardConfig) -> CardPrimar
                     label: window.label.clone(),
                     value: window.used_raw,
                     unit: Some(window.unit.clone()),
+                    exact_decimal: None,
                     health_used_percent: None,
                 },
                 None => CardPrimary {
                     label: "未提供余额".into(),
                     value: None,
                     unit: None,
+                    exact_decimal: None,
                     health_used_percent: None,
                 },
             },
@@ -371,6 +495,8 @@ fn value_item(window: &QuotaWindow) -> CardItem {
         .or(window.remaining)
         .or_else(|| usage_percent(window));
     CardItem::Balance {
+        exact_decimal: None,
+        expires_at: None,
         label: window.label.clone(),
         value,
         unit: window.unit.clone(),
@@ -379,6 +505,8 @@ fn value_item(window: &QuotaWindow) -> CardItem {
 
 fn remaining_balance_item(window: &QuotaWindow, label_suffix: &'static str) -> CardItem {
     CardItem::Balance {
+        exact_decimal: None,
+        expires_at: None,
         label: format!("{}{}", window.label, label_suffix),
         value: remaining_amount(window),
         unit: window.unit.clone(),
@@ -395,6 +523,8 @@ fn balance_breakdown(balance: &Balance, role: BalanceRole) -> Vec<CardItem> {
             let mut items = Vec::new();
             if let Some(value) = balance.topped_up {
                 items.push(CardItem::Balance {
+                    exact_decimal: None,
+                    expires_at: None,
                     label: topped_up_label.into(),
                     value: Some(value),
                     unit: unit.clone(),
@@ -402,6 +532,8 @@ fn balance_breakdown(balance: &Balance, role: BalanceRole) -> Vec<CardItem> {
             }
             if let Some(value) = balance.granted {
                 items.push(CardItem::Balance {
+                    exact_decimal: None,
+                    expires_at: None,
                     label: granted_label.into(),
                     value: Some(value),
                     unit,
@@ -410,6 +542,8 @@ fn balance_breakdown(balance: &Balance, role: BalanceRole) -> Vec<CardItem> {
             items
         }
         BalanceRole::Supplemental { label } => vec![CardItem::Balance {
+            exact_decimal: None,
+            expires_at: None,
             label: label.into(),
             value: Some(balance.total),
             unit: QuotaUnit::Currency(balance.currency.clone()),
@@ -439,7 +573,8 @@ pub fn present(
                 unreachable!();
             };
             window_values.push(remaining_balance_item(window, label_suffix));
-        } else if window.limit.is_some_and(|limit| limit > 0.0) {
+        } else if config.show_partial_quota_windows || window.limit.is_some_and(|limit| limit > 0.0)
+        {
             quota_items.push(quota_item(window));
         } else {
             window_values.push(value_item(window));
@@ -451,10 +586,24 @@ pub fn present(
         items.extend(balance_breakdown(balance, config.balance_role));
     }
     items.extend(window_values);
+    if let Some(credits) = &snapshot.credits {
+        items.extend(credits.details.iter().map(|detail| CardItem::Balance {
+            label: detail.label.clone(),
+            unit: QuotaUnit::Credits,
+            value: None,
+            exact_decimal: detail.amount.clone(),
+            expires_at: detail.expires_at,
+        }));
+    }
 
     AccountCardModel {
         account_id: snapshot.account_id.clone(),
-        account_label: snapshot.account_label.clone(),
+        account_label: if config.query_scope == Some(QueryScope::Credential) {
+            None
+        } else {
+            snapshot.account_label.clone()
+        },
+        query_scope: config.query_scope,
         provider: CardProvider {
             id: snapshot.provider_id.clone(),
             name: snapshot.display_name.clone(),
@@ -470,6 +619,7 @@ pub fn present(
         status: snapshot.status,
         fetched_at: snapshot.fetched_at,
         last_error: snapshot.last_error.clone(),
+        can_reauthorize: false,
     }
 }
 
@@ -487,6 +637,7 @@ mod tests {
             plan_name: None,
             billing,
             balance: None,
+            credits: None,
             windows: vec![],
             fidelity: Fidelity::Exact,
             status: HealthStatus::Ok,
@@ -701,7 +852,7 @@ mod tests {
     #[test]
     fn every_registered_provider_can_emit_the_standard_contract() {
         let providers = registry();
-        assert_eq!(providers.len(), 18);
+        assert_eq!(providers.len(), 35);
 
         for provider in providers {
             let mut source = snapshot(provider.id(), provider.billing_mode());

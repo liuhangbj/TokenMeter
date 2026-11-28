@@ -4514,7 +4514,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokenmeter"
-version = "0.9.12"
+version = "0.9.13"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4525,7 +4525,10 @@ dependencies = [
  "hkdf",
  "hmac",
  "hostname",
+ "libc",
  "log",
+ "objc2-app-kit",
+ "objc2-foundation",
  "open",
  "rand 0.8.7",
  "reqwest 0.12.28",

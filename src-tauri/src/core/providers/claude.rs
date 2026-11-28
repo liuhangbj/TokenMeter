@@ -410,6 +410,7 @@ fn auth_expired_snapshot(provider: &ClaudeProvider) -> ProviderSnapshot {
         plan_name: None,
         billing: BillingMode::Subscription,
         balance: None,
+        credits: None,
         windows: vec![],
         fidelity: Fidelity::Estimated,
         status: HealthStatus::AuthExpired,
@@ -698,6 +699,7 @@ impl Provider for ClaudeProvider {
             plan_name: current_plan_name,
             billing: BillingMode::Subscription,
             balance: None,
+            credits: None,
             windows,
             fidelity: Fidelity::Estimated,
             status: if main_used.is_some_and(|used| used >= 100.0) {

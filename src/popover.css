@@ -326,8 +326,15 @@ html[data-theme="cyberpunk"] .card::before {
 html[data-theme="cyberpunk"] .icon-btn:hover { box-shadow: 0 0 12px var(--theme-glow); }
 html[data-theme="cyberpunk"] .status-dot { box-shadow: 0 0 0 3px rgba(34, 227, 178, 0.07), 0 0 8px currentColor; }
 .card-head .spacer { flex: 1; }
+.card-query-scope {
+  margin: -4px 0 9px;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
 
-/* 状态点（5 段） */
+/* 状态点 */
 .status-dot {
   width: 9px;
   height: 9px;
@@ -341,6 +348,7 @@ html[data-theme="cyberpunk"] .status-dot { box-shadow: 0 0 0 3px rgba(34, 227, 1
 .status-dot.lv4 { background: var(--lv4); }
 .status-dot.lv5 { background: var(--lv5); }
 .status-dot.stale { background: var(--stale); }
+.status-dot.neutral { color: var(--text-3); background: currentColor; }
 
 /* ---- 额度窗口行 ---- */
 .card-details {
@@ -359,8 +367,8 @@ html[data-theme="cyberpunk"] .status-dot { box-shadow: 0 0 0 3px rgba(34, 227, 1
   gap: 8px;
   margin-bottom: 5px;
 }
-/* 标签与重置倒计时都允许收缩省略：保证右侧百分比/数值（nowrap）永远完整可见，
-   最坏字符串（长模型名 + "1 天 23 小时 59 分钟后重置"）在 380px 下不挤压换行。 */
+/* Shared labels and balance expiry dates may elide. Quota rows below
+   preserve their countdown and usage instead. */
 .wrow-label {
   font-size: 11.5px; color: var(--text-2); font-weight: 550;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -372,6 +380,18 @@ html[data-theme="cyberpunk"] .status-dot { box-shadow: 0 0 0 3px rgba(34, 227, 1
   min-width: 0;
 }
 .wrow-pct { font-size: 11.5px; font-weight: 650; white-space: nowrap; color: var(--text-1); }
+.quota-row .wrow-top { flex-wrap: wrap; row-gap: 2px; }
+.quota-row .wrow-label { flex: 1 1 3rem; }
+.quota-row .wrow-reset,
+.quota-row .wrow-pct {
+  flex: 0 0 auto;
+  max-width: 100%;
+  margin-inline-start: auto;
+  text-align: right;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.quota-row .wrow-reset:empty { display: none; }
 .metric-row {
   margin: 0;
   padding: 9px 0 1px;
@@ -387,6 +407,23 @@ html[data-theme="cyberpunk"] .status-dot { box-shadow: 0 0 0 3px rgba(34, 227, 1
 .metric-row + .metric-row { margin-top: 8px; }
 .metric-row .wrow-top { margin-bottom: 0; }
 .metric-row .wrow-pct { font-size: 12.5px; }
+.exact-value { display: inline-block; position: relative; }
+.exact-value > summary { cursor: pointer; list-style: none; text-decoration: underline dotted; text-underline-offset: .18em; }
+.exact-value > summary::-webkit-details-marker { display: none; }
+.exact-value-text {
+  display: block;
+  box-sizing: border-box;
+  width: min(245px, calc(100vw - 88px));
+  padding: 5px 0;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.balance-hero .exact-value-text { width: min(310px, calc(100vw - 70px)); }
+.credit-amount { overflow-wrap: anywhere; }
+.credit-amount > span { white-space: nowrap; }
 
 /* 进度条 */
 .bar {
@@ -603,6 +640,14 @@ html[data-theme="classic"][data-appearance="dark"] .status-dot {
   color: var(--text-3);
   padding: 4px 0 2px;
 }
+.settings-save-error {
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  padding: 4px 0;
+}
+
 .settings-update-row {
   display: flex;
   align-items: center;

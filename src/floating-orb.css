@@ -871,6 +871,66 @@ html[data-theme="classic"] .floating-orb-account {
   font-weight: 480;
   letter-spacing: 0;
 }
+
+.orb-credits-unit { font-size: 11px; }
+.floating-orb.small .floating-orb-value.orb-credits-short { height: auto; }
+.floating-orb-stage.collapsed .floating-orb.small .orb-credits-short {
+  bottom: 4px;
+  padding-block: 1px;
+}
+
+/* An integer can outgrow the planet's curved clipping area. Keep its digits
+   in one text node, wrap them inside the existing window, and retain the unit. */
+.floating-orb-stage .floating-orb > .orb-credits-wide {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  left: 50%;
+  top: 50%;
+  bottom: auto;
+  width: calc(100% - 12px);
+  max-width: none;
+  height: auto;
+  overflow: visible;
+  padding: 4px;
+  border: 1px solid var(--orb-health);
+  border-radius: 8px;
+  background: var(--raised-bg);
+  color: var(--text-1);
+  font: 600 16px/1.12 "Share Tech Mono", "SFMono-Regular", Consolas, monospace;
+  letter-spacing: 0;
+  text-shadow: none;
+  text-align: center;
+  white-space: normal;
+  transform: translate(-50%, -50%);
+}
+.orb-credits-wide > span:first-child { width: 100%; overflow-wrap: anywhere; }
+
+.floating-orb-stage .floating-orb.small > .floating-orb-value.orb-credits-wide {
+  left: 50%;
+  right: auto;
+  bottom: auto;
+  width: min(94px, calc(100vw - 6px));
+  max-width: none;
+  height: auto;
+  padding: 1px 3px;
+  border: 1px solid var(--orb-health);
+  border-radius: 6px;
+  background: var(--raised-bg);
+  font: 600 12px/12px "Share Tech Mono", "SFMono-Regular", Consolas, monospace;
+  letter-spacing: 0;
+  transform: translate(-50%, -50%);
+}
+.floating-orb.small > .orb-credits-wide > .orb-credits-unit { line-height: 10px; }
+.floating-orb-stage.collapsed .floating-orb.small > .orb-credits-wide {
+  top: auto;
+  bottom: -6px;
+  transform: translateX(-50%);
+}
+.floating-orb-stage .floating-orb.small.has-wide-credits:hover { transform: none; }
+.floating-orb-stage .floating-orb-list:has(.orb-credits-wide) { width: min(94px, 100%); }
+
 html[data-theme="classic"] .floating-orb-list {
   width: 94px;
   gap: 9px;

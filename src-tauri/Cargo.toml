@@ -1,10 +1,11 @@
 [package]
 name = "tokenmeter"
-version = "0.9.12"
+version = "0.9.13"
 description = "Cross-platform menu bar app for monitoring AI token/quota usage"
 authors = ["hangbits"]
 edition = "2021"
 license = "MIT"
+default-run = "tokenmeter"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -12,7 +13,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 hmac = "0.12"
@@ -37,11 +38,19 @@ open = { version = "5", features = ["shellexecute-on-windows"] }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { version = "0.2", optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSURL"] }
+
 [features]
 # 生产/独立二进制必需：启用后前端资源内嵌进 exe（custom protocol），
 # 否则即使 release 构建也会按 dev 模式去连 devUrl（localhost:1420），
 # 托盘面板会报"无法访问此页面 / localhost 拒绝连接"。
 custom-protocol = ["tauri/custom-protocol"]
+workbuddy-cn-personal-qa = []
+workbuddy-desktop-qa = ["workbuddy-cn-personal-qa", "serde_json/raw_value", "dep:libc"]
+workbuddy-desktop-qa-synthetic = ["workbuddy-desktop-qa"]
 # 默认不开启系统托盘原生菜单（我们手动构建）
 default = []
 

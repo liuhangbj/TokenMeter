@@ -1,0 +1,25 @@
+{
+  "code": 0,
+  "data": {
+    "TotalCredits": 90.3,
+    "Packages": [
+      {
+        "PackageCode": "fixture-base",
+        "CycleTotalCapacity": "100.0",
+        "CycleUsedCapacity": 15.3,
+        "CycleFrozenCapacity": 4.5,
+        "CycleRemainCapacity": "80.2"
+      },
+      {
+        "PackageCode": "fixture-bonus",
+        "CycleTotalCapacity": 12,
+        "CycleUsedCapacity": 1.9,
+        "CycleFrozenCapacity": 0,
+        "CycleRemainCapacity": "10.1"
+      }
+    ],
+    "CreditGroups": [
+      {"Kind": "plan_bonus", "CycleRemainCapacity": "10.1", "CycleFrozenCapacity": 0}
+    ]
+  }
+}

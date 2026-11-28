@@ -13,7 +13,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { AccountCardModel, AppSettings, FloatingOrbSettings, QuotaUnit } from "./types";
 import { BrandIcon } from "./icons";
-import { fmtTokens, usageLevel } from "./utils";
+import { formatCredits, formatExactCurrency, fmtTokens, queryScopeNotice, statusDotClass, usageLevel } from "./utils";
 import { applyTheme } from "./themeRuntime";
 
 function resolveAccountName(card: AccountCardModel, settings: AppSettings | null): string {
@@ -27,8 +27,8 @@ function applyOrder(cards: AccountCardModel[], order: string[]): AccountCardMode
     return [...cards].sort((a, b) => {
       const urgency = (card: AccountCardModel) => {
         if (card.status === "Exhausted") return 100;
-        if (card.status === "AuthExpired" || card.status === "NetworkError") return 99;
-        return card.primary.health_used_percent ?? (card.primary.value !== null ? 1 : 0);
+        if (card.status === "AuthExpired" || card.status === "PermissionDenied" || card.status === "NetworkError") return 99;
+        return card.primary.health_used_percent ?? (card.primary.value !== null || card.primary.exact_decimal ? 1 : 0);
       };
       return urgency(b) - urgency(a);
     });
@@ -42,17 +42,13 @@ function applyOrder(cards: AccountCardModel[], order: string[]): AccountCardMode
 }
 
 function healthLevel(card: AccountCardModel): string {
-  if (card.status === "AuthExpired" || card.status === "NetworkError") return "stale";
-  if (card.status === "Exhausted") return "lv5";
-  if (card.status === "Degraded") return "lv3";
   const percent = card.primary.health_used_percent;
-  if (percent === null) return "neutral";
-  return `lv${usageLevel(percent, true)}`;
+  return statusDotClass(card.status, usageLevel(percent, percent !== null));
 }
 
 function waterLevel(card: AccountCardModel): number | null {
   const percent = card.primary.health_used_percent;
-  if (percent === null || !Number.isFinite(percent)) return null;
+  if (card.status === "Unknown" || percent === null || !Number.isFinite(percent)) return null;
   return Math.max(3, Math.min(100, percent));
 }
 
@@ -97,20 +93,67 @@ function Orb({
   ariaLabel?: string;
 }) {
   const water = waterLevel(card);
-  const value = compactValue(card.primary.value, card.primary.unit);
+  const { unit, exact_decimal: exact } = card.primary;
+  const currency = unit && typeof unit === "object" && "Currency" in unit ? unit.Currency : null;
+  let value: string;
+  let full: string;
+  if (unit === "Credits") {
+    value = formatCredits(exact);
+    full = value;
+  } else if (currency !== null && exact !== undefined) {
+    value = formatExactCurrency(exact, currency, large ? "orb" : "small-orb");
+    full = formatExactCurrency(exact, currency);
+  } else {
+    value = compactValue(card.primary.value, unit);
+    full = value;
+  }
+  // In the tighter layouts a three-letter currency and its amount have
+  // separate lines so both remain readable at the normal compact size.
+  const currencyPrefix = currency === null ? "" : `${currency} `;
+  const wrapsCurrency = exact !== undefined
+    && currencyPrefix !== ""
+    && value.length >= (large ? 9 : 7)
+    && value.includes(currencyPrefix);
+  const creditsSuffix = " 积分";
+  const wrapsCredits = unit === "Credits" && value.endsWith(creditsSuffix);
+  const creditsAmount = wrapsCredits ? value.slice(0, -creditsSuffix.length) : "";
+  const wideCredits = creditsAmount.length > (large ? 8 : 5);
+  const isExactAmount = exact !== undefined && currency !== null;
+  const compactTextLength = large ? 7 : 5;
+  const shortValue = value.length <= 5 || (value.length === 6 && !value.startsWith("≈"));
+  const amountFontSize = large ? 19 : shortValue ? 10 : 9;
+  const scope = queryScopeNotice(card.query_scope);
+  const spoken = ariaLabel ? `${ariaLabel} ${value}` : (large
+    ? `${card.provider.name} ${accountName} ${value}，打开主面板`
+    : `切换到 ${card.provider.name} ${accountName} ${value}`);
+  const title = `${card.provider.name} · ${accountName} · ${card.primary.label} ${full}`;
+  const amount = (
+    <span
+      className={`floating-orb-value tnum${wideCredits ? " orb-credits-wide" : wrapsCredits ? " orb-credits-short" : ""}`}
+      style={wideCredits ? undefined : wrapsCredits
+        ? { display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
+            overflow: "visible", lineHeight: 1, gap: large ? 2 : 0, fontSize: large ? 17 : 12 }
+        : wrapsCurrency
+        ? { display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
+            overflow: "visible", lineHeight: large ? 1.15 : 1, fontSize: large ? 17 : 9 }
+        : isExactAmount && value.length >= compactTextLength ? { fontSize: amountFontSize } : undefined}
+    >{wrapsCredits
+      ? <><span>{creditsAmount}</span><span className="orb-credits-unit">{creditsSuffix.trim()}</span></>
+      : wrapsCurrency
+      ? <><span>{currencyPrefix}</span><span>{value.replace(currencyPrefix, "")}</span></>
+      : value}</span>
+  );
   return (
     <button
-      className={`floating-orb ${large ? "large" : "small"} ${healthLevel(card)}`}
+      className={`floating-orb ${large ? "large" : "small"} ${healthLevel(card)}${wideCredits ? " has-wide-credits" : ""}`}
       type="button"
       onClick={onClick}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerCancel}
-      aria-label={ariaLabel ?? (large
-        ? `${card.provider.name} ${accountName} ${value}，打开主面板`
-        : `切换到 ${card.provider.name} ${accountName} ${value}`)}
-      title={`${card.provider.name} · ${accountName} · ${card.primary.label} ${value}`}
+      aria-label={scope ? `${spoken}，${scope}` : spoken}
+      title={scope ? `${title} · ${scope}` : title}
     >
       <span className="floating-orb-planet">
         {water !== null && (
@@ -127,8 +170,9 @@ function Orb({
             size={large ? 76 : 31}
           />
         </span>
-        <span className="floating-orb-value tnum">{value}</span>
+        {!wideCredits && amount}
       </span>
+      {wideCredits && amount}
     </button>
   );
 }

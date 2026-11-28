@@ -276,6 +276,7 @@ impl Provider for VolcengineProvider {
                 currency: "CNY".into(),
                 available,
             }),
+            credits: None,
             windows,
             fidelity: Fidelity::Exact,
             status: if available {

@@ -59,6 +59,7 @@ fn paused_snapshot(cred: &Credential) -> ProviderSnapshot {
         plan_name: None,
         billing: BillingMode::Subscription,
         balance: None,
+        credits: None,
         windows: vec![],
         fidelity: Fidelity::Partial,
         status: HealthStatus::Degraded,

@@ -264,6 +264,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_wire_oauth_interval_keeps_legacy_integer_and_string() {
+        for (wire, expected) in [
+            (
+                r#"{"device_auth_id":"fixture","user_code":"CODE","interval":7}"#,
+                7,
+            ),
+            (
+                r#"{"device_auth_id":"fixture","usercode":"CODE","interval":" 8 "}"#,
+                8,
+            ),
+            (r#"{"device_auth_id":"fixture","user_code":"CODE"}"#, 5),
+        ] {
+            let body: UserCodeResp = serde_json::from_slice(wire.as_bytes()).unwrap();
+            assert_eq!(body.interval.as_u64(), expected);
+        }
+        for interval in ["7.5", "-1", r#"{"$serde_json::private::Number":"7"}"#] {
+            let wire = format!(
+                r#"{{"device_auth_id":"fixture","user_code":"CODE","interval":{interval}}}"#
+            );
+            assert!(serde_json::from_slice::<UserCodeResp>(wire.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn identity_prefers_username_then_email_then_id() {
         let payload = URL_SAFE_NO_PAD
             .encode(br#"{"email":"ada@example.com","name":"Ada","chatgpt_account_id":"acct_123"}"#);

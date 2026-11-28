@@ -5,12 +5,21 @@
 //! - `platform` 平台壳（托盘 / 浏览器 / macOS Accessory 策略）
 //! - `commands` IPC 薄层；本文件只负责插件注册、窗口事件与退出守卫。
 
+#[cfg(all(
+    feature = "workbuddy-desktop-qa",
+    not(all(target_os = "macos", feature = "custom-protocol"))
+))]
+compile_error!("WorkBuddy desktop QA requires macOS and custom-protocol");
+
 mod commands;
 mod core;
 mod platform;
+#[cfg(test)]
+mod s1_synthetic_tests;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{Emitter, Manager};
+#[cfg(not(feature = "workbuddy-desktop-qa"))]
 use tauri_plugin_autostart::MacosLauncher;
 
 /// 用户是否明确选择了退出（托盘菜单「退出」）。
@@ -54,54 +63,75 @@ pub(crate) fn mark_panel_hidden() {
 
 #[tokio::main]
 async fn main() {
-    // 崩溃落盘：任何线程 panic 都写日志文件（若设置了 TOKENMETER_LOG_FILE），
-    // 否则只走默认 stderr。这样 Windows 上闪退也能拿到根因。
-    let log_file = std::env::var("TOKENMETER_LOG_FILE").ok();
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if let Some(path) = &log_file {
-            let msg = format!("PANIC: {info}\n");
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                use std::io::Write;
-                let _ = f.write_all(msg.as_bytes());
+    #[cfg(feature = "workbuddy-desktop-qa")]
+    {
+        use core::desktop_qa::{verify_offline, VERIFY_SAMPLE_ARG};
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new(VERIFY_SAMPLE_ARG)) {
+            let expected = args.next();
+            if args.next().is_some() {
+                eprintln!("QA AC10 replay rejected: InvalidArguments");
+                std::process::exit(2);
             }
+            match verify_offline(
+                expected.as_deref().and_then(std::ffi::OsStr::to_str),
+                std::io::stdin().lock(),
+            ) {
+                Ok(receipt) => println!("QA AC10 sample verified {receipt}"),
+                Err(error) => {
+                    eprintln!("QA AC10 replay rejected: {error:?}");
+                    std::process::exit(2);
+                }
+            }
+            return;
         }
-        default_hook(info);
-    }));
-
-    // 日志：默认输出到 stderr（GUI 子系统下不可见，无副作用）。
-    // 设 TOKENMETER_LOG_FILE=<path> 时同时写文件——仅 CI/排查用，正常使用零文件。
-    if let Ok(path) = std::env::var("TOKENMETER_LOG_FILE") {
-        let file = std::fs::File::create(&path).expect("无法创建日志文件");
-        let target = env_logger::Target::Pipe(Box::new(file));
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-            .target(target)
-            .init();
-    } else {
-        env_logger::init();
     }
+    let context = tauri::generate_context!();
+    #[cfg(feature = "workbuddy-desktop-qa")]
+    {
+        if context.config().identifier != core::desktop_qa::IDENTIFIER
+            || context.config().product_name.as_deref() != Some(core::desktop_qa::PRODUCT)
+        {
+            eprintln!("WorkBuddy 桌面 QA 的应用身份不匹配");
+            std::process::exit(2);
+        }
+        if let Err(error) = core::desktop_qa::initialize(
+            #[cfg(feature = "workbuddy-desktop-qa-synthetic")]
+            platform::desktop_qa::restrict_scene_network,
+        ) {
+            eprintln!("WorkBuddy 桌面 QA 停止：{error}");
+            std::process::exit(2);
+        }
+        std::panic::set_hook(Box::new(|_| eprintln!("WorkBuddy 桌面 QA 内部错误")));
+        // Restrict QA diagnostics to the fixed messages emitted by this module.
+        env_logger::Builder::new()
+            .filter_module("tokenmeter::core::desktop_qa", log::LevelFilter::Warn)
+            .init();
+    }
+    #[cfg(not(feature = "workbuddy-desktop-qa"))]
+    initialize_logs();
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(not(feature = "workbuddy-desktop-qa"))]
+    let builder = builder
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             None,
         ))
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
-        // 单实例锁：纯菜单栏 App 必须单实例。重复启动时聚焦已有实例的
-        // 面板（如果开着），防止多实例托盘图标互相干扰（Windows 实测有
-        // 两个 tokenmeter.exe 同时在跑，点击事件混乱 → 观感"闪退"）。
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            // 二次启动：若面板已经创建则按平台定位后显示，不能直接 show
-            // 尚未定位的隐藏窗口（Windows 会出现在默认位置）。
-            if app.get_webview_window("popover").is_some() {
-                platform::tray::show_panel_on_primary_monitor(app);
-            }
-        }))
+        .plugin(tauri_plugin_updater::Builder::new().build());
+
+    let builder = builder.plugin(tauri_plugin_process::init());
+
+    // QA already owns the data directory lock. A second QA launch is refused
+    // before any plugin or store runs, so it cannot use the production IPC wakeup.
+    #[cfg(not(feature = "workbuddy-desktop-qa"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        if app.get_webview_window("popover").is_some() {
+            platform::tray::show_panel_on_primary_monitor(app);
+        }
+    }));
+
+    let app = builder
         .invoke_handler(tauri::generate_handler![
             commands::get_account_cards,
             commands::list_addable_providers,
@@ -118,23 +148,41 @@ async fn main() {
             commands::resize_panel,
             commands::set_account_nickname,
             commands::set_card_order,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::open_external,
             commands::interval_options,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::save_api_key_provider,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::import_local_credential,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::kimi_device_start,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::kimi_device_poll,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::codex_device_start,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::codex_device_poll,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::claude_oauth_start,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::claude_oauth_complete,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::openrouter_oauth_start,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::openrouter_oauth_poll,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::gemini_oauth_start,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::gemini_oauth_poll,
+            commands::browser_auth_prepare,
+            commands::browser_auth_begin,
+            commands::browser_auth_finish,
+            commands::browser_auth_cancel,
             commands::remove_provider,
             commands::has_configured_providers,
             commands::quit_app,
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             commands::log_frontend_error,
         ])
         .setup(|app| {
@@ -145,6 +193,7 @@ async fn main() {
             let current = core::settings::load();
             app.manage(core::scheduler_ctl::new_ctl(current.refresh_interval_secs));
             app.manage(core::scheduler::new_snapshots());
+            app.manage(core::browser_auth::BrowserAuth::default());
             platform::tray::build_tray(app.handle())?;
 
             // 启动即创建隐藏面板：前端在后台完成测量与尺寸定型，
@@ -174,6 +223,7 @@ async fn main() {
 
             // 调试钩子：TOKENMETER_AUTO_PANEL=1 时启动即创建并显示面板，
             // 并通知前端进入"添加供应商"视图（UI 抓屏/布局调试用）。
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             if std::env::var("TOKENMETER_AUTO_PANEL").as_deref() == Ok("1") {
                 let handle = app.handle().clone();
                 let h2 = handle.clone();
@@ -184,6 +234,7 @@ async fn main() {
                     let _ = h2.emit("debug-auto-panel", ());
                 });
             }
+            #[cfg(not(feature = "workbuddy-desktop-qa"))]
             if std::env::var("TOKENMETER_AUTO_ORB").as_deref() == Ok("1") {
                 platform::floating_orb::show_for_debug(app.handle());
             }
@@ -208,6 +259,12 @@ async fn main() {
                         POPOVER_HAS_FOCUS.store(true, Ordering::Relaxed);
                     }
                     tauri::WindowEvent::Focused(false) => {
+                        #[cfg(feature = "workbuddy-desktop-qa")]
+                        if core::desktop_qa::stable_panel() {
+                            POPOVER_HAS_FOCUS.store(false, Ordering::Relaxed);
+                            return;
+                        }
+
                         #[cfg(not(target_os = "windows"))]
                         {
                             if POPOVER_HAS_FOCUS.swap(false, Ordering::Relaxed) {
@@ -267,7 +324,7 @@ async fn main() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application");
 
     app.run(|_app_handle, event| {
@@ -280,4 +337,38 @@ async fn main() {
             }
         }
     });
+}
+
+#[cfg(not(feature = "workbuddy-desktop-qa"))]
+fn initialize_logs() {
+    // 崩溃落盘：任何线程 panic 都写日志文件（若设置了 TOKENMETER_LOG_FILE），
+    // 否则只走默认 stderr。这样 Windows 上闪退也能拿到根因。
+    let log_file = std::env::var("TOKENMETER_LOG_FILE").ok();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(path) = &log_file {
+            let msg = format!("PANIC: {info}\n");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                use std::io::Write;
+                let _ = f.write_all(msg.as_bytes());
+            }
+        }
+        default_hook(info);
+    }));
+
+    // 日志：默认输出到 stderr（GUI 子系统下不可见，无副作用）。
+    // 设 TOKENMETER_LOG_FILE=<path> 时同时写文件——仅 CI/排查用，正常使用零文件。
+    if let Ok(path) = std::env::var("TOKENMETER_LOG_FILE") {
+        let file = std::fs::File::create(&path).expect("无法创建日志文件");
+        let target = env_logger::Target::Pipe(Box::new(file));
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+            .target(target)
+            .init();
+    } else {
+        env_logger::init();
+    }
 }

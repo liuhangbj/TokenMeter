@@ -47,6 +47,7 @@ fn auth_expired(provider: &GeminiProvider) -> ProviderSnapshot {
         plan_name: None,
         billing: BillingMode::Subscription,
         balance: None,
+        credits: None,
         windows: vec![],
         fidelity: Fidelity::Partial,
         status: HealthStatus::AuthExpired,
@@ -375,15 +376,10 @@ impl Provider for GeminiProvider {
             .send()
             .await?;
         let status = response.status();
-        let source = response.text().await?;
         if !status.is_success() {
-            anyhow::bail!(
-                "Gemini 凭证刷新失败 HTTP {}：{}",
-                status.as_u16(),
-                source.trim()
-            );
+            anyhow::bail!("Gemini 凭证刷新失败 HTTP {}", status.as_u16());
         }
-        let value = serde_json::from_str::<Value>(&source)?;
+        let value = response.json::<Value>().await?;
         let access_token = value
             .get("access_token")
             .and_then(Value::as_str)
@@ -472,6 +468,7 @@ impl Provider for GeminiProvider {
                 currency: "Credits".into(),
                 available: total > 0.0,
             }),
+            credits: None,
             windows,
             fidelity: Fidelity::Exact,
             status,
@@ -535,6 +532,7 @@ mod tests {
             plan_name: Some("Google AI Pro".into()),
             billing: BillingMode::Subscription,
             balance: None,
+            credits: None,
             windows: vec![
                 QuotaWindow {
                     period: WindowPeriod::Hours5,

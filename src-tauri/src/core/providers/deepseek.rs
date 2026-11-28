@@ -118,6 +118,7 @@ impl Provider for DeepSeekProvider {
                 currency: info.currency.clone(),
                 available: resp.is_available,
             }),
+            credits: None,
             windows: vec![],
             fidelity: Fidelity::Exact,
             status: if resp.is_available {

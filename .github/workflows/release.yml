@@ -67,12 +67,14 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }} --features custom-protocol
           tagName: v__VERSION__
           releaseName: "TokenMeter v__VERSION__"
           releaseBody: |
-            - 修复 macOS App 只有 linker 签名、未覆盖 Info.plist 与资源，导致下载后可能被系统判定为“已损坏”的问题
-            - Apple Silicon 与 Intel 发布任务新增最终 DMG 和 updater 包的架构、版本、bundle ID、资源封印与严格签名校验
+            - 新增 WorkBuddy 国内个人账户接入。通过系统浏览器授权后，可查看可用积分和服务返回的资源包明细。
+            - 修复 Codex、Kimi Code 和 OpenAI Platform 部分合法小数响应的解析兼容性。已报告的零继续显示为零，缺失额度保持未知。
+            - 改善通用额度卡片的状态和重置时间显示。账户刷新异常时，卡片会显示相应状态；通用设置保存失败时会提示并恢复原设置。
+            - 暂未开放的供应商在新增账户和本机凭证导入时会被拒绝。已有账户仍可管理。
 
             说明：macOS 包使用免费的完整 ad-hoc 签名，不是 Apple Developer ID 签名，也未经过 Apple 公证。首次从互联网下载后，macOS 仍可能要求在“隐私与安全性”中手动允许。
 

@@ -6,6 +6,7 @@
 #![allow(dead_code)] // Provider API surface; consumed by M2/M3 add-provider UI, not yet read in M1
 
 pub mod anthropic_api;
+pub(crate) mod bailian;
 pub mod claude;
 pub mod codex;
 pub mod deepseek;
@@ -19,12 +20,16 @@ pub mod moonshot;
 pub mod openai_platform;
 pub mod openrouter;
 pub mod presentation;
+pub(crate) mod s3a;
+pub(crate) mod s3b;
+pub(crate) mod s4;
 pub mod siliconflow;
 pub mod tencent;
 pub mod tencent_coding_plan;
 pub mod tencent_token_plan;
 pub mod tencent_tokenhub;
 pub mod volcengine;
+pub mod workbuddy;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -32,6 +37,46 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
+
+/// Numeric text for the legacy adapters whose existing model uses f64.
+/// Inspect the mantissa before accepting zero so underflow stays invalid.
+fn legacy_finite_number(text: &str) -> Option<f64> {
+    let value = text.parse::<f64>().ok()?;
+    let mantissa = text.split(['e', 'E']).next().unwrap_or(text);
+    (value.is_finite()
+        && (value != 0.0 || !mantissa.bytes().any(|byte| matches!(byte, b'1'..=b'9'))))
+    .then_some(value)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LegacyNumber(f64);
+
+impl<'de> Deserialize<'de> for LegacyNumber {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // With arbitrary_precision, an untagged intermediate cannot distinguish
+        // decimals from objects using serde_json's private number marker.
+        let raw = <Box<serde_json::value::RawValue>>::deserialize(deserializer)?;
+        let text = raw.get();
+        let number = if text.starts_with('"') {
+            let string: String = serde_json::from_str(text).map_err(serde::de::Error::custom)?;
+            legacy_finite_number(string.trim())
+        } else {
+            legacy_finite_number(text)
+        };
+        number
+            .map(Self)
+            .ok_or_else(|| serde::de::Error::custom("expected a finite number or numeric string"))
+    }
+}
+
+impl LegacyNumber {
+    fn value(self) -> f64 {
+        self.0
+    }
+}
 
 // ---------- 统一数据模型 ----------
 
@@ -49,6 +94,51 @@ pub enum QuotaUnit {
     Requests,
     Tokens,
     Currency(String),
+    Credits,
+}
+
+/// A checked, nonnegative decimal encoding for credit units. Never convert it to a float.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ExactDecimal(String);
+
+impl TryFrom<String> for ExactDecimal {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let (whole, fraction) = value.split_once('.').unwrap_or((&value, ""));
+        let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+        if !(1..=21).contains(&whole.len())
+            || (whole.len() > 1 && whole.starts_with('0'))
+            || !digits(whole)
+            || (value.contains('.') && !(1..=18).contains(&fraction.len()))
+            || !digits(fraction)
+        {
+            return Err("无效的积分十进制数");
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<ExactDecimal> for String {
+    fn from(value: ExactDecimal) -> Self {
+        value.0
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreditAmount {
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<ExactDecimal>,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreditBalance {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary: Option<CreditAmount>,
+    pub details: Vec<CreditAmount>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,7 +187,9 @@ pub enum Fidelity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HealthStatus {
     Ok,
+    Unknown,
     AuthExpired,
+    PermissionDenied,
     Degraded,
     Exhausted,
     NetworkError,
@@ -116,6 +208,8 @@ pub struct ProviderSnapshot {
     pub plan_name: Option<String>,
     pub billing: BillingMode,
     pub balance: Option<Balance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<CreditBalance>,
     pub windows: Vec<QuotaWindow>,
     pub fidelity: Fidelity,
     pub status: HealthStatus,
@@ -141,6 +235,18 @@ pub enum Brand {
     Gemini,
     SiliconFlow,
     Volcengine,
+    WorkBuddy,
+    Bailian,
+    Xai,
+    Muse,
+    Cursor,
+    Kiro,
+    Antigravity,
+    Qoder,
+    Cline,
+    OpenCode,
+    Ollama,
+    GitHubCopilot,
 }
 
 /// “添加供应商”界面的一级厂商分组。
@@ -158,6 +264,18 @@ pub enum Vendor {
     Google,
     SiliconFlow,
     Volcengine,
+    WorkBuddy,
+    Bailian,
+    Xai,
+    Muse,
+    Cursor,
+    Kiro,
+    Antigravity,
+    Qoder,
+    Cline,
+    OpenCode,
+    Ollama,
+    GitHubCopilot,
 }
 
 impl Brand {
@@ -174,6 +292,18 @@ impl Brand {
             Brand::Gemini => Vendor::Google,
             Brand::SiliconFlow => Vendor::SiliconFlow,
             Brand::Volcengine => Vendor::Volcengine,
+            Brand::WorkBuddy => Vendor::WorkBuddy,
+            Brand::Bailian => Vendor::Bailian,
+            Brand::Xai => Vendor::Xai,
+            Brand::Muse => Vendor::Muse,
+            Brand::Antigravity => Vendor::Antigravity,
+            Brand::Kiro => Vendor::Kiro,
+            Brand::Cursor => Vendor::Cursor,
+            Brand::Qoder => Vendor::Qoder,
+            Brand::Cline => Vendor::Cline,
+            Brand::OpenCode => Vendor::OpenCode,
+            Brand::Ollama => Vendor::Ollama,
+            Brand::GitHubCopilot => Vendor::GitHubCopilot,
         }
     }
 }
@@ -192,6 +322,18 @@ impl Vendor {
             Vendor::Google => "google",
             Vendor::SiliconFlow => "siliconflow",
             Vendor::Volcengine => "volcengine",
+            Vendor::WorkBuddy => "workbuddy",
+            Vendor::Bailian => "bailian",
+            Vendor::Xai => "xai",
+            Vendor::Muse => "muse",
+            Vendor::Antigravity => "antigravity",
+            Vendor::Kiro => "kiro",
+            Vendor::Cursor => "cursor",
+            Vendor::Qoder => "qoder",
+            Vendor::Cline => "cline",
+            Vendor::OpenCode => "opencode",
+            Vendor::Ollama => "ollama",
+            Vendor::GitHubCopilot => "github-copilot",
         }
     }
 
@@ -208,6 +350,18 @@ impl Vendor {
             Vendor::Google => "Google",
             Vendor::SiliconFlow => "SiliconFlow",
             Vendor::Volcengine => "火山引擎",
+            Vendor::WorkBuddy => "WorkBuddy",
+            Vendor::Bailian => "阿里云百炼",
+            Vendor::Xai => "xAI",
+            Vendor::Muse => "Meta",
+            Vendor::Antigravity => "Antigravity",
+            Vendor::Kiro => "Kiro",
+            Vendor::Cursor => "Cursor",
+            Vendor::Qoder => "Qoder",
+            Vendor::Cline => "Cline",
+            Vendor::OpenCode => "OpenCode",
+            Vendor::Ollama => "Ollama",
+            Vendor::GitHubCopilot => "GitHub Copilot",
         }
     }
 
@@ -225,6 +379,18 @@ impl Vendor {
             Vendor::Google => Brand::Gemini,
             Vendor::SiliconFlow => Brand::SiliconFlow,
             Vendor::Volcengine => Brand::Volcengine,
+            Vendor::WorkBuddy => Brand::WorkBuddy,
+            Vendor::Bailian => Brand::Bailian,
+            Vendor::Xai => Brand::Xai,
+            Vendor::Muse => Brand::Muse,
+            Vendor::Antigravity => Brand::Antigravity,
+            Vendor::Kiro => Brand::Kiro,
+            Vendor::Cursor => Brand::Cursor,
+            Vendor::Qoder => Brand::Qoder,
+            Vendor::Cline => Brand::Cline,
+            Vendor::OpenCode => Brand::OpenCode,
+            Vendor::Ollama => Brand::Ollama,
+            Vendor::GitHubCopilot => Brand::GitHubCopilot,
         }
     }
 
@@ -241,6 +407,18 @@ impl Vendor {
             Vendor::Google => 8,
             Vendor::Volcengine => 9,
             Vendor::SiliconFlow => 10,
+            Vendor::WorkBuddy => 11,
+            Vendor::Bailian => 12,
+            Vendor::Xai => 13,
+            Vendor::Muse => 14,
+            Vendor::Antigravity => 17,
+            Vendor::Kiro => 16,
+            Vendor::Cursor => 15,
+            Vendor::Qoder => 18,
+            Vendor::Cline => 19,
+            Vendor::OpenCode => 20,
+            Vendor::Ollama => 21,
+            Vendor::GitHubCopilot => 22,
         }
     }
 }
@@ -281,6 +459,9 @@ pub struct AuthField {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AuthSpec {
+    BrowserPoll {
+        hint: &'static str,
+    },
     // ⚠️ snake_case 会把 OAuth 拆成 "o_auth"，须显式重命名为 "oauth"（前端按此判断）
     #[serde(rename = "oauth")]
     OAuth {
@@ -303,10 +484,61 @@ pub enum AuthSpec {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Credential {
     /// 任意 JSON 序列化后的凭证内容（token / api key / secret pair）
     pub data: serde_json::Value,
+}
+
+/// A fixed read route. The service decides the actual account and region.
+#[derive(Clone, Copy)]
+pub struct CredentialReadScope {
+    pub(super) endpoint: &'static str,
+    pub(super) resource: &'static str,
+}
+
+impl CredentialReadScope {
+    fn binding(self) -> serde_json::Value {
+        serde_json::json!({
+            "method": "GET",
+            "endpoint": self.endpoint,
+            "region_policy": "provider_default",
+            "resource": self.resource,
+        })
+    }
+
+    pub(crate) fn prepare(self, fields: &HashMap<String, String>) -> anyhow::Result<Credential> {
+        let key = fields
+            .get("read_key")
+            .filter(|_| fields.len() == 1)
+            .map(|key| key.trim_matches([' ', '\t']))
+            .filter(|key| valid_read_key(key))
+            .ok_or_else(|| anyhow::anyhow!("请输入此查询入口支持的凭证"))?;
+        Ok(Credential {
+            data: serde_json::json!({"read_key": key, "query_scope": self.binding()}),
+        })
+    }
+
+    pub(crate) fn matches(self, credential: &Credential) -> bool {
+        credential.data["query_scope"] == self.binding()
+    }
+
+    pub(crate) fn key(self, credential: &Credential) -> anyhow::Result<&str> {
+        credential.data["read_key"]
+            .as_str()
+            .filter(|key| self.matches(credential) && valid_read_key(key))
+            .ok_or_else(|| anyhow::anyhow!("凭证与固定查询范围不匹配"))
+    }
+}
+
+fn valid_read_key(key: &str) -> bool {
+    (1..=4096).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Credential([redacted])")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -371,6 +603,14 @@ pub trait Provider: Send + Sync {
     /// 驱动「添加供应商」表单的动态渲染
     fn auth_spec(&self) -> AuthSpec;
 
+    fn credential_read_scope(&self) -> Option<CredentialReadScope> {
+        None
+    }
+
+    fn browser_login(&self) -> Option<&dyn super::browser_auth::BrowserLogin> {
+        None
+    }
+
     /// 是否在「添加供应商」入口中可见。
     /// 默认 true。无官方 API 的平台（腾讯 Coding Plan、腾讯个人版 Token Plan）
     /// 暂返回 false 隐藏入口——代码保留，未来官方 API 提供时改回 true 即恢复。
@@ -398,10 +638,24 @@ pub trait Provider: Send + Sync {
         Ok(None)
     }
 
+    /// A provider with typed refresh failures can require stronger proof before
+    /// a new key is written. Legacy providers retain their existing validation.
+    async fn validate_key(&self, cred: &Credential) -> anyhow::Result<()> {
+        self.fetch(cred).await.map(drop)
+    }
+
     async fn fetch(&self, cred: &Credential) -> anyhow::Result<ProviderSnapshot>;
 }
 
 /// 全部 provider 的注册表。添加界面与调度器都从这里取得实现。
+#[cfg(all(feature = "workbuddy-desktop-qa", not(test)))]
+pub fn registry() -> Vec<Arc<dyn Provider>> {
+    vec![Arc::new(workbuddy::WorkBuddyProvider::new(
+        super::workbuddy::Region::China,
+    ))]
+}
+
+#[cfg(not(all(feature = "workbuddy-desktop-qa", not(test))))]
 pub fn registry() -> Vec<Arc<dyn Provider>> {
     vec![
         Arc::new(claude::ClaudeProvider::new()),
@@ -422,6 +676,29 @@ pub fn registry() -> Vec<Arc<dyn Provider>> {
         Arc::new(gemini::GeminiProvider::new()),
         Arc::new(volcengine::VolcengineProvider::new()),
         Arc::new(siliconflow::SiliconFlowProvider::new()),
+        Arc::new(s3a::grok::Grok::default()),
+        Arc::new(s3a::xai_api::XaiApi::default()),
+        Arc::new(s3a::muse::Muse),
+        Arc::new(s3b::cursor::Cursor::default()),
+        Arc::new(s3b::cursor::Cursor::team()),
+        Arc::new(s3b::kiro::Kiro::default()),
+        Arc::new(s3b::antigravity::Antigravity::default()),
+        Arc::new(s4::qoder::Qoder::default()),
+        Arc::new(s4::subscriptions::Subscription::cline()),
+        Arc::new(s4::subscriptions::Subscription::go()),
+        Arc::new(s4::ollama::Ollama::default()),
+        Arc::new(s4::copilot::Copilot::default()),
+        Arc::new(bailian::BailianProvider(bailian::Scope::CodingChina)),
+        Arc::new(bailian::BailianProvider(
+            bailian::Scope::CodingInternational,
+        )),
+        Arc::new(bailian::BailianProvider(bailian::Scope::TokenPersonalChina)),
+        Arc::new(workbuddy::WorkBuddyProvider::new(
+            super::workbuddy::Region::China,
+        )),
+        Arc::new(workbuddy::WorkBuddyProvider::new(
+            super::workbuddy::Region::International,
+        )),
     ]
 }
 

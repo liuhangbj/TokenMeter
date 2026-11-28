@@ -482,6 +482,7 @@ impl Provider for GlmCodingPlanProvider {
             plan_name,
             billing: BillingMode::Subscription,
             balance: None,
+            credits: None,
             windows,
             fidelity: Fidelity::Estimated,
             status: if main_used.is_some_and(|value| value >= 100.0) {

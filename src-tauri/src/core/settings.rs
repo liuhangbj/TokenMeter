@@ -142,7 +142,27 @@ pub fn load() -> Settings {
 /// 保存设置（0600 权限写文件）。
 pub fn save(settings: &Settings) -> anyhow::Result<()> {
     let p = settings_path()?;
-    let json = serde_json::to_string_pretty(settings)?;
+    let updated = serde_json::to_value(settings)?;
+    let mut document = match std::fs::read(&p) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .context("设置文件已损坏，原文件保持不变")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => return Err(error.into()),
+    };
+    let root = document.as_object_mut().context("设置文件必须为对象")?;
+    for (key, value) in updated.as_object().context("设置序列化失败")? {
+        if key == "floating_orb" {
+            // Its keys are named fields. In contrast, account_nicknames is a map
+            // whose missing keys may represent explicit deletions, so replace it.
+            crate::core::store::merge_fields(
+                root.entry(key.clone()).or_insert(serde_json::Value::Null),
+                value,
+            );
+        } else {
+            root.insert(key.clone(), value.clone());
+        }
+    }
+    let json = serde_json::to_string_pretty(&document)?;
     write_private(&p, json.as_bytes())
 }
 

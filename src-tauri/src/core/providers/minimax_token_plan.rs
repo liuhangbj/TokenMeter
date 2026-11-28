@@ -423,6 +423,7 @@ fn oauth_auth_expired(provider: &MiniMaxTokenPlanProvider, cred: &Credential) ->
         plan_name: None,
         billing: BillingMode::Subscription,
         balance: None,
+        credits: None,
         windows: vec![],
         fidelity: Fidelity::Exact,
         status: HealthStatus::AuthExpired,
@@ -719,6 +720,7 @@ impl Provider for MiniMaxTokenPlanProvider {
                 currency: "Credits".into(),
                 available: value > 0.0,
             }),
+            credits: None,
             windows,
             fidelity: Fidelity::Exact,
             status: if main_used.is_some_and(|value| value >= 100.0) {

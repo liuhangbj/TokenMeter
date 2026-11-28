@@ -1,5 +1,5 @@
 // 添加供应商：厂商折叠分组 → 产品类型 → 数据驱动的认证流程。
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AddableProvider, AuthField, AuthSpec } from "./types";
 import { brandStyleVars } from "./utils";
@@ -15,7 +15,8 @@ import {
 type Step =
   | { kind: "pick" }
   | { kind: "form"; provider: AddableProvider }
-  | { kind: "oauth"; provider: AddableProvider };
+  | { kind: "oauth"; provider: AddableProvider }
+  | { kind: "browser_poll"; provider: AddableProvider };
 
 interface VendorGroup {
   vendor: AddableProvider["vendor"];
@@ -122,7 +123,10 @@ export function AddProvider({ onDone }: { onDone: () => void }) {
     setError(null);
     setBusy(false);
     setSuccess(false);
-    if (primaryAuthKind(provider.auth_spec) === "oauth") {
+    const kind = primaryAuthKind(provider.auth_spec);
+    if (kind === "browser_poll") {
+      setStep({ kind, provider });
+    } else if (kind === "oauth") {
       setStep({ kind: "oauth", provider });
     } else {
       setStep({ kind: "form", provider });
@@ -185,6 +189,19 @@ export function AddProvider({ onDone }: { onDone: () => void }) {
           ? () => setStep({ kind: "form", provider: step.provider })
           : undefined}
       />
+    );
+  }
+
+  if (step.kind === "browser_poll") {
+    return (
+      <BrowserPollFlow
+        providerId={step.provider.id}
+        hint={step.provider.auth_spec.kind === "browser_poll" ? step.provider.auth_spec.hint : undefined}
+        onBack={() => setStep({ kind: "pick" })}
+        onDone={onDone}
+      >
+        <ProductIntro provider={step.provider} />
+      </BrowserPollFlow>
     );
   }
 
@@ -266,6 +283,132 @@ export function AddProvider({ onDone }: { onDone: () => void }) {
         {providers.length > 0 && (
           <div className="wizard-note"><span>ⓘ</span> 同一厂商可添加多个账户</div>
         )}
+      </div>
+    </div>
+  );
+}
+
+type FormAttempt = { form_id: string; generation: number };
+
+function cancelAttempt(form: FormAttempt) {
+  return invoke("browser_auth_cancel", { form });
+}
+
+export function BrowserPollFlow({
+  providerId, accountId, hint, onBack, onDone, children,
+}: {
+  providerId: string;
+  accountId?: string;
+  hint?: string;
+  onBack: () => void;
+  onDone: () => void;
+  children?: React.ReactNode;
+}) {
+  const [formId] = useState(() => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    (byte) => byte.toString(16).padStart(2, "0")).join(""));
+  const generation = useRef(0);
+  const active = useRef<FormAttempt | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [url, setUrl] = useState("");
+  const [browserDispatched, setBrowserDispatched] = useState(false);
+  const [browserError, setBrowserError] = useState("");
+
+  useEffect(() => () => {
+    const form = active.current;
+    active.current = null;
+    if (form) void cancelAttempt(form).catch(() => {});
+  }, []);
+
+  const open = async (page: string, form: FormAttempt) => {
+    try {
+      await openExternal(page);
+      if (active.current === form) setBrowserError("");
+    } catch {
+      if (active.current === form) setBrowserError("浏览器未打开，请重试打开或复制地址。");
+    }
+  };
+
+  const start = async () => {
+    if (active.current) return;
+    const form = { form_id: formId, generation: ++generation.current };
+    active.current = form;
+    setBusy(true);
+    setError("");
+    setUrl("");
+    setBrowserDispatched(false);
+    setBrowserError("");
+    try {
+      const ticket = await invoke<string>("browser_auth_prepare", { providerId, form, accountId: accountId ?? null });
+      if (active.current !== form) return;
+      const proof = { form, ticket };
+      const page = await invoke<string>("browser_auth_begin", { proof });
+      if (active.current !== form) return;
+      setUrl(page);
+      setBrowserDispatched(true);
+      if (page) await open(page, form);
+      if (active.current !== form) return;
+      await invoke<string>("browser_auth_finish", { proof });
+      if (active.current !== form) return;
+      active.current = null;
+      onDone();
+    } catch (reason) {
+      if (active.current !== form) return;
+      active.current = null;
+      setBusy(false);
+      setUrl("");
+      setError(String(reason));
+      void cancelAttempt(form).catch(() => {});
+    }
+  };
+
+  const cancel = async (leave: boolean) => {
+    const form = active.current;
+    if (form) {
+      active.current = null;
+      try {
+        await cancelAttempt(form);
+      } catch (reason) {
+        setError(`取消授权失败：${String(reason)}。请重新打开此表单。`);
+        setUrl("");
+        setBusy(false);
+        return;
+      }
+    }
+    setBusy(false);
+    setUrl("");
+    setBrowserError("");
+    if (leave) onBack();
+  };
+
+  return (
+    <div className="wizard wizard-auth">
+      <WizardHeader title={accountId ? "重新授权" : "添加账户"} subtitle="浏览器授权并同步额度" onBack={() => void cancel(true)} />
+      <div className="wizard-main">
+        {children}
+        {hint && <div className="auth-hint">{hint}</div>}
+        {busy && <div className="form-status working" role="status">{browserDispatched ? "等待在浏览器完成授权…" : "正在准备授权…"}</div>}
+        {browserError && <div className="form-status error" role="alert">{browserError}</div>}
+        {error && <div className="form-status error" role="alert">{error}</div>}
+        {url && (
+          <span className="device-actions">
+            <button type="button" onClick={() => {
+              if (active.current) void open(url, active.current);
+            }}>重新打开浏览器</button>
+            <button type="button" onClick={() => {
+              const form = active.current;
+              void navigator.clipboard.writeText(url).then(
+                () => { if (active.current === form) setBrowserError("授权地址已复制。"); },
+                () => { if (active.current === form) setBrowserError("复制失败，请使用重新打开浏览器。"); },
+              );
+            }}>复制授权地址</button>
+          </span>
+        )}
+        <button className="btn primary block auth-submit" type="button" disabled={busy}
+          onClick={() => void start()}>
+          {error ? "重试浏览器授权" : "浏览器授权登录"}
+        </button>
+        {busy && <button className="btn secondary block" type="button" onClick={() => void cancel(false)}>取消授权</button>}
       </div>
     </div>
   );

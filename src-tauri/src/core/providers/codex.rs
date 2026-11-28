@@ -74,6 +74,71 @@ fn credential_string<'a>(credential: &'a Credential, key: &str) -> Option<&'a st
         .filter(|value| !value.is_empty())
 }
 
+pub(crate) fn refreshed_credential(
+    previous: &Credential,
+    response: &serde_json::Value,
+) -> anyhow::Result<Option<Credential>> {
+    let Some(access_token) = response
+        .get("access_token")
+        .and_then(|value| value.as_str())
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(None);
+    };
+    let mut updated = previous.clone();
+    let data = updated
+        .data
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("Codex 凭证格式无效"))?;
+    data.insert("access_token".into(), json!(access_token));
+    for key in ["refresh_token", "id_token"] {
+        match response.get(key) {
+            None => {}
+            Some(serde_json::Value::String(value)) if !value.is_empty() => {
+                data.insert(key.into(), json!(value));
+            }
+            Some(serde_json::Value::Null | serde_json::Value::String(_)) => {
+                data.remove(key);
+            }
+            Some(_) => anyhow::bail!("Codex 续期响应的 {key} 格式无效"),
+        }
+    }
+    if let Some(value) = response.get("id_token") {
+        let previous_id = credential_string(previous, "account_id")
+            .map(str::to_owned)
+            .or_else(|| {
+                let identity =
+                    oauth_codex::extract_identity(credential_string(previous, "id_token")?)?;
+                (!identity.account_id.is_empty()).then_some(identity.account_id)
+            });
+        let replacement = value
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .map(|token| {
+                oauth_codex::extract_identity(token)
+                    .ok_or_else(|| anyhow::anyhow!("Codex 续期身份格式无效"))
+            })
+            .transpose()?;
+        if let Some(identity) = replacement {
+            if !identity.account_id.is_empty() {
+                if previous_id
+                    .as_deref()
+                    .is_some_and(|id| id != identity.account_id)
+                {
+                    anyhow::bail!("Codex 续期后的账户与原账户不匹配");
+                }
+                data.insert("account_id".into(), json!(identity.account_id));
+            }
+            if let Some(label) = identity.account_label {
+                data.insert("account_label".into(), json!(label));
+            }
+        } else {
+            data.remove("account_label");
+        }
+    }
+    Ok(Some(updated))
+}
+
 fn cli_account_id(auth: &serde_json::Value) -> Option<String> {
     let tokens = auth.get("tokens")?;
     tokens
@@ -195,38 +260,15 @@ struct Credits {
     #[serde(default)]
     unlimited: Option<bool>,
     #[serde(default)]
-    balance: Option<NumStr>,
-}
-
-/// 兼容数字 / 数字字符串（credits.balance 实测为字符串 "0"）。
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum NumStr {
-    N(f64),
-    S(String),
-}
-
-impl NumStr {
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            NumStr::N(n) if n.is_finite() => Some(*n),
-            NumStr::S(s) => s
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|value| value.is_finite()),
-            _ => None,
-        }
-    }
+    balance: Option<LegacyNumber>,
 }
 
 fn credit_balance(credits: Option<&Credits>) -> Option<Balance> {
     let credits = credits?;
     let unlimited = credits.unlimited.unwrap_or(false);
-    let balance = credits.balance.as_ref().and_then(NumStr::as_f64)?;
+    let balance = credits.balance?.value();
 
-    // wham/usage 即使在余额为 0 时也可能返回 has_credits=false；
-    // 只要 credits 对象存在，就保留这一项供前端明确显示 $0，而不是整行消失。
+    // 显式的零余额仍可见，即使 wham/usage 返回 has_credits=false。
     Some(Balance {
         total: balance,
         granted: None,
@@ -430,6 +472,7 @@ fn snapshot_from_wham(
         plan_name,
         billing: BillingMode::Subscription,
         balance: credit_balance(body.credits.as_ref()),
+        credits: None,
         windows,
         fidelity,
         status,
@@ -549,24 +592,6 @@ impl Provider for CodexProvider {
         let Some(rt) = rt else {
             return Ok(None);
         };
-        let previous_account_id = cred
-            .data
-            .get("account_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let previous_account_label = cred
-            .data
-            .get("account_label")
-            .and_then(|value| value.as_str())
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        let previous_id_token = cred
-            .data
-            .get("id_token")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .to_string();
         let client = super::http_client();
         let resp = client
             .post(TOKEN_URL)
@@ -579,39 +604,13 @@ impl Provider for CodexProvider {
             let status = resp.status();
             return Err(anyhow::anyhow!("Codex 凭证续期失败 HTTP {status}"));
         }
-        let v = resp.json::<serde_json::Value>().await?;
-        let Some(at) = v.get("access_token").and_then(|x| x.as_str()) else {
+        let response = resp.json::<serde_json::Value>().await?;
+        let Some(refreshed) = refreshed_credential(cred, &response)? else {
             return Ok(None);
         };
-        let new_rt = v
-            .get("refresh_token")
-            .and_then(|x| x.as_str())
-            .unwrap_or(rt);
-        let id_token = v
-            .get("id_token")
-            .and_then(|value| value.as_str())
-            .unwrap_or(&previous_id_token);
-        let refreshed_identity = oauth_codex::extract_identity(id_token).unwrap_or_default();
-        let account_id = if refreshed_identity.account_id.is_empty() {
-            previous_account_id
-        } else {
-            refreshed_identity.account_id
-        };
-        let account_label = refreshed_identity.account_label.or(previous_account_label);
-        let refreshed = Credential {
-            data: json!({
-                "access_token": at,
-                "id_token": id_token,
-                "account_id": account_id,
-                "refresh_token": new_rt,
-                "account_label": account_label,
-                (SOURCE_AUTH_PATH): credential_string(cred, SOURCE_AUTH_PATH),
-            }),
-        };
-        if let Err(error) = sync_refreshed_cli_auth(cred, &refreshed) {
-            // refresh token 可能已经轮换，TokenMeter 必须保留新凭证；CLI 同步失败
-            // 单独记录，不能丢弃已经成功取得的新 token。
-            log::warn!("同步 Codex CLI 轮换凭证失败: {error}");
+        if sync_refreshed_cli_auth(cred, &refreshed).is_err() {
+            // The TokenMeter slot still needs the rotated tokens.
+            log::warn!("同步 Codex CLI 轮换凭证失败");
         }
         Ok(Some(refreshed))
     }
@@ -646,6 +645,7 @@ impl Provider for CodexProvider {
                 plan_name: None,
                 billing: BillingMode::Subscription,
                 balance: None,
+                credits: None,
                 windows: vec![],
                 fidelity: Fidelity::Exact,
                 status: HealthStatus::AuthExpired,
@@ -695,7 +695,7 @@ fn display_plan_name(plan_type: &str) -> String {
 mod tests {
     use super::{
         credit_balance, display_plan_name, merge_refreshed_tokens_into_cli_auth, refresh_request,
-        snapshot_from_wham, CodexProvider, Credits, NumStr, WhamResp, CLIENT_ID,
+        snapshot_from_wham, CodexProvider, WhamResp, CLIENT_ID,
     };
     use crate::core::providers::presentation::CardItem;
     use crate::core::providers::{Credential, HealthStatus, Provider, QuotaUnit};
@@ -780,7 +780,7 @@ mod tests {
         )));
         assert!(card.items.iter().any(|item| matches!(
             item,
-            CardItem::Balance { label, value: Some(25.5), unit: QuotaUnit::Currency(currency) }
+            CardItem::Balance { label, value: Some(25.5), unit: QuotaUnit::Currency(currency), .. }
                 if label == "Credit 余额" && currency == "USD"
         )));
     }
@@ -839,16 +839,57 @@ mod tests {
     }
 
     #[test]
-    fn keeps_zero_credit_balance_visible() {
-        let credits = Credits {
-            has_credits: Some(false),
-            unlimited: Some(false),
-            balance: Some(NumStr::S("0".to_string())),
-        };
+    fn direct_wire_codex_balance_keeps_decimal_string_integer_and_zero() {
+        for (input, expected) in [
+            (r#"25.5"#, 25.5),
+            (r#""25.5""#, 25.5),
+            ("25", 25.0),
+            (r#"" 0 ""#, 0.0),
+            ("0", 0.0),
+        ] {
+            let wire = format!(
+                r#"{{"plan_type":"plus","rate_limit":{{"primary_window":{{"used_percent":3.5,"limit_window_seconds":18000}}}},"credits":{{"has_credits":false,"unlimited":false,"balance":{input}}}}}"#
+            );
+            let body: WhamResp = serde_json::from_slice(wire.as_bytes()).unwrap();
+            let balance = credit_balance(body.credits.as_ref()).unwrap();
+            assert_eq!(balance.total, expected, "{input}");
+            assert_eq!(balance.available, expected > 0.0, "{input}");
+            let primary = body.rate_limit.unwrap().primary_window.unwrap();
+            assert_eq!(primary.used_percent, Some(3.5));
+            assert_eq!(primary.limit_window_seconds, Some(18_000));
+        }
+    }
 
-        let balance = credit_balance(Some(&credits)).expect("credits object should stay visible");
-        assert_eq!(balance.total, 0.0);
-        assert!(!balance.available);
+    #[test]
+    fn direct_wire_codex_missing_balance_stays_unknown() {
+        for wire in [
+            r#"{"credits":{"has_credits":false}}"#,
+            r#"{"credits":{"unlimited":true,"balance":null}}"#,
+            r#"{"credits":null}"#,
+        ] {
+            let body: WhamResp = serde_json::from_slice(wire.as_bytes()).unwrap();
+            assert!(credit_balance(body.credits.as_ref()).is_none());
+        }
+    }
+
+    #[test]
+    fn direct_wire_codex_rejects_bad_balance_types_and_unrepresentable_values() {
+        for input in [
+            "true",
+            "[]",
+            r#"{"$serde_json::private::Number":"25.5"}"#,
+            r#""not a balance""#,
+            r#""NaN""#,
+            r#"" 1e999 ""#,
+            "1e999",
+            "-1e-999",
+        ] {
+            let wire = format!(r#"{{"credits":{{"balance":{input}}}}}"#);
+            assert!(
+                serde_json::from_slice::<WhamResp>(wire.as_bytes()).is_err(),
+                "{input}"
+            );
+        }
     }
 
     #[test]

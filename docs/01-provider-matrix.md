@@ -29,6 +29,7 @@
 | 9 | Gemini Code Assist | Google | 订阅 | Google OAuth / Gemini CLI | Google 官方 CLI 使用的 Code Assist 接口 |
 | 10 | 火山引擎费用中心 | Volcengine | 按量 | Access Key / Secret Key | ✅ 官方 |
 | 11 | SiliconFlow 国际站 | SiliconFlow | 按量 | API Key | ✅ 官方旧接口，待真实响应；中国站余额接口已停服 |
+| 12 | WorkBuddy 国内个人 | WorkBuddy | 积分 | 系统浏览器登录配对 | ⚠️ 桌面客户端协议；查询可用积分和已知资源包 |
 
 ---
 
@@ -391,6 +392,10 @@ Version：2026-03-22
 新增入口。
 
 ---
+
+## 9. WorkBuddy 国内个人
+
+从添加账户面板发起授权，在系统默认浏览器完成 WorkBuddy 登录。应用核验国内个人身份后只读查询积分。可用积分四舍五入为完整整数，资源包和到期明细在服务返回可靠数据时显示。国际和团队账户未开放。
 
 ## 数据可得性总结
 

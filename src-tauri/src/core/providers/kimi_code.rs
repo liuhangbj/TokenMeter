@@ -53,11 +53,11 @@ struct UsagesResp {
 #[derive(Debug, Deserialize)]
 struct QuotaDetail {
     #[serde(default)]
-    limit: Option<NumStr>,
+    limit: Option<LegacyNumber>,
     #[serde(default)]
-    used: Option<NumStr>,
+    used: Option<LegacyNumber>,
     #[serde(default)]
-    remaining: Option<NumStr>,
+    remaining: Option<LegacyNumber>,
     #[serde(default, rename = "resetTime", alias = "reset_at")]
     reset_time: Option<String>,
 }
@@ -111,26 +111,48 @@ struct BoosterWallet {
 #[derive(Debug, Deserialize)]
 struct Money {
     #[serde(default, rename = "priceInCents")]
-    price_in_cents: Option<NumStr>,
+    price_in_cents: Option<LegacyNumber>,
     #[serde(default)]
     currency: Option<String>,
 }
 
-/// 兼容数字 / 数字字符串两种形态（实测均为字符串，但保留数字兜底）。
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum NumStr {
-    N(f64),
-    S(String),
+impl Money {
+    fn major_units(&self) -> Option<f64> {
+        let cents = self.price_in_cents?.value();
+        let amount = cents / 100.0;
+        (cents == 0.0 || amount != 0.0).then_some(amount)
+    }
 }
 
-impl NumStr {
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            NumStr::N(n) if !n.is_nan() => Some(*n),
-            NumStr::S(s) => s.trim().parse::<f64>().ok(),
-            _ => None,
+impl BoosterWallet {
+    fn quota_window(&self) -> Option<QuotaWindow> {
+        let limit = self
+            .monthly_charge_limit
+            .as_ref()
+            .and_then(Money::major_units);
+        let used = self.monthly_used.as_ref().and_then(Money::major_units);
+        if limit.is_none() && used.is_none() {
+            return None;
         }
+        let currency = self
+            .monthly_charge_limit
+            .as_ref()
+            .and_then(|money| money.currency.clone())
+            .unwrap_or_else(|| "CNY".to_string());
+        let used_pct = match (limit, used) {
+            (Some(l), Some(u)) if l > 0.0 => Some((u / l * 100.0).min(100.0)),
+            _ => None,
+        };
+        Some(QuotaWindow {
+            period: WindowPeriod::Month,
+            label: "Extra Usage".to_string(),
+            used: used_pct,
+            used_raw: used,
+            limit,
+            remaining: limit.zip(used).map(|(l, u)| (l - u).max(0.0)),
+            unit: QuotaUnit::Currency(currency),
+            reset_at: None,
+        })
     }
 }
 
@@ -148,14 +170,12 @@ fn make_window(
     unit: QuotaUnit,
     d: &QuotaDetail,
 ) -> Option<QuotaWindow> {
-    let limit = d.limit.as_ref().and_then(|x| x.as_f64());
-    let used = d.used.as_ref().and_then(|x| x.as_f64()).or_else(|| {
-        match (limit, d.remaining.as_ref().and_then(|x| x.as_f64())) {
-            (Some(l), Some(r)) => Some((l - r).max(0.0)),
-            _ => None,
-        }
-    });
-    let remaining = d.remaining.as_ref().and_then(|x| x.as_f64());
+    let limit = d.limit.map(LegacyNumber::value);
+    let remaining = d.remaining.map(LegacyNumber::value);
+    let used = d
+        .used
+        .map(LegacyNumber::value)
+        .or_else(|| limit.zip(remaining).map(|(l, r)| (l - r).max(0.0)));
     // 三层全空视为无此窗口
     if limit.is_none() && used.is_none() && remaining.is_none() {
         return None;
@@ -319,6 +339,7 @@ impl Provider for KimiCodeProvider {
                 plan_name: None,
                 billing: BillingMode::Subscription,
                 balance: None,
+                credits: None,
                 windows: vec![],
                 fidelity: Fidelity::Exact,
                 status: HealthStatus::AuthExpired,
@@ -412,42 +433,11 @@ impl Provider for KimiCodeProvider {
         // "本月 Extra Usage 限额 100、已用 monthlyUsed"。这里保留 limit/used/
         // remaining 原始语义；展示映射层会把它变成“Extra Usage 余额”数值行，
         // 不显示进度条，也不参与套餐主值健康度。
-        if let Some(bw) = &body.booster_wallet {
-            let limit_cents = bw
-                .monthly_charge_limit
+        windows.extend(
+            body.booster_wallet
                 .as_ref()
-                .and_then(|m| m.price_in_cents.as_ref())
-                .and_then(|x| x.as_f64());
-            let used = bw
-                .monthly_used
-                .as_ref()
-                .and_then(|m| m.price_in_cents.as_ref())
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0);
-            let currency = bw
-                .monthly_charge_limit
-                .as_ref()
-                .and_then(|m| m.currency.clone())
-                .unwrap_or_else(|| "CNY".to_string());
-            let limit_yuan = limit_cents.map(|c| c / 100.0);
-            let used_yuan = used / 100.0;
-            let used_pct = match limit_yuan {
-                Some(l) if l > 0.0 => Some((used_yuan / l * 100.0).min(100.0)),
-                _ => None,
-            };
-            if limit_yuan.is_some() || used_yuan > 0.0 {
-                windows.push(QuotaWindow {
-                    period: WindowPeriod::Month,
-                    label: "Extra Usage".to_string(),
-                    used: used_pct,
-                    used_raw: Some(used_yuan),
-                    limit: limit_yuan,
-                    remaining: limit_yuan.map(|l| (l - used_yuan).max(0.0)),
-                    unit: QuotaUnit::Currency(currency),
-                    reset_at: None,
-                });
-            }
-        }
+                .and_then(BoosterWallet::quota_window),
+        );
 
         Ok(ProviderSnapshot {
             account_id: String::new(),
@@ -457,6 +447,7 @@ impl Provider for KimiCodeProvider {
             plan_name,
             billing: BillingMode::Subscription,
             balance: None, // Kimi 无"账户余额"概念，boosterWallet 已转为额度条
+            credits: None,
             windows,
             fidelity: Fidelity::Exact,
             status: HealthStatus::Ok,
@@ -485,8 +476,158 @@ fn kimi_tier_name(level: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{kimi_tier_name, KimiCodeProvider};
-    use crate::core::providers::Provider;
+    use super::{kimi_tier_name, make_window, KimiCodeProvider, UsagesResp};
+    use crate::core::providers::{LegacyNumber, Provider, QuotaUnit, WindowPeriod};
+
+    #[test]
+    fn direct_wire_kimi_usage_and_wallet_accept_decimal_string_integer_and_zero() {
+        for (input, expected) in [
+            ("0.75", 0.75),
+            (r#""0.75""#, 0.75),
+            ("1", 1.0),
+            (r#""0""#, 0.0),
+            ("0", 0.0),
+        ] {
+            let wire = format!(
+                r#"{{"usage":{{"limit":"2","remaining":{input},"resetTime":"2026-11-30T00:00:00Z"}},
+                    "limits":[{{"window":{{"duration":300,"timeUnit":"minute"}},"detail":{{"limit":2,"used":{input}}}}}],
+                    "boosterWallet":{{"monthlyChargeLimit":{{"priceInCents":100,"currency":"CNY"}},"monthlyUsed":{{"priceInCents":{input}}}}}}}"#
+            );
+            let body: UsagesResp = serde_json::from_slice(wire.as_bytes()).unwrap();
+            let weekly = make_window(
+                WindowPeriod::Week,
+                "weekly",
+                QuotaUnit::Requests,
+                body.usage.as_ref().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(weekly.remaining, Some(expected), "{input}");
+            assert_eq!(weekly.used_raw, Some(2.0 - expected), "{input}");
+            assert!(weekly.reset_at.is_some());
+            let rolling = &body.limits[0];
+            assert_eq!(rolling.window.as_ref().unwrap().duration, Some(300));
+            assert_eq!(
+                rolling
+                    .detail
+                    .as_ref()
+                    .unwrap()
+                    .used
+                    .map(LegacyNumber::value),
+                Some(expected)
+            );
+            assert_eq!(
+                body.booster_wallet
+                    .unwrap()
+                    .monthly_used
+                    .unwrap()
+                    .price_in_cents
+                    .map(LegacyNumber::value),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn direct_wire_kimi_null_and_missing_remain_unknown() {
+        let wire = br#"{"usage":{"limit":"2","remaining":null},
+            "limits":[{"detail":{}}],
+            "boosterWallet":{"monthlyChargeLimit":{"priceInCents":100},"monthlyUsed":{}}}"#;
+        let body: UsagesResp = serde_json::from_slice(wire).unwrap();
+        let weekly = make_window(
+            WindowPeriod::Week,
+            "weekly",
+            QuotaUnit::Requests,
+            body.usage.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(weekly.limit, Some(2.0));
+        assert_eq!(weekly.remaining, None);
+        assert_eq!(weekly.used_raw, None);
+        assert!(make_window(
+            WindowPeriod::Hours5,
+            "rolling",
+            QuotaUnit::Requests,
+            body.limits[0].detail.as_ref().unwrap(),
+        )
+        .is_none());
+        assert!(body
+            .booster_wallet
+            .unwrap()
+            .monthly_used
+            .unwrap()
+            .price_in_cents
+            .is_none());
+    }
+
+    #[test]
+    fn direct_wire_kimi_rejects_bad_quota_and_wallet_types() {
+        for input in [
+            "false",
+            "[]",
+            r#"{"$serde_json::private::Number":"0.75"}"#,
+            r#""invalid""#,
+            "1e999",
+            r#""1e999""#,
+            "1e-999",
+        ] {
+            let quota = format!(r#"{{"usage":{{"remaining":{input}}}}}"#);
+            let wallet =
+                format!(r#"{{"boosterWallet":{{"monthlyUsed":{{"priceInCents":{input}}}}}}}"#);
+            for wire in [quota, wallet] {
+                assert!(
+                    serde_json::from_slice::<UsagesResp>(wire.as_bytes()).is_err(),
+                    "{input}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_wire_kimi_wallet_underflow_keeps_independent_amounts_and_true_zero() {
+        let cases = [
+            ("5e-324", "0", Some((None, Some(0.0), None))),
+            ("5e-324", "null", None),
+            ("null", "null", None),
+            ("5e-324", "50", Some((None, Some(0.5), None))),
+            ("100", "5e-324", Some((Some(1.0), None, None))),
+            ("0", "5e-324", Some((Some(0.0), None, None))),
+            ("0", "0", Some((Some(0.0), Some(0.0), Some(0.0)))),
+            (
+                "100",
+                r#""0.75""#,
+                Some((Some(1.0), Some(0.0075), Some(0.9925))),
+            ),
+        ];
+        for (limit, used, expected) in cases {
+            let wire = format!(
+                r#"{{"usage":{{"remaining":0.75}},"boosterWallet":{{
+                    "monthlyChargeLimit":{{"priceInCents":{limit},"currency":"CNY"}},
+                    "monthlyUsed":{{"priceInCents":{used}}}}}}}"#
+            );
+            let body: UsagesResp = serde_json::from_slice(wire.as_bytes()).unwrap();
+            let weekly = make_window(
+                WindowPeriod::Week,
+                "weekly",
+                QuotaUnit::Requests,
+                body.usage.as_ref().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(weekly.remaining, Some(0.75));
+            let wallet = body.booster_wallet.unwrap().quota_window();
+            if let Some(window) = &wallet {
+                assert_eq!(window.unit, QuotaUnit::Currency("CNY".into()));
+                let (_, used, remaining) = expected.expect("a known wallet amount");
+                let dto = serde_json::to_value(window).unwrap();
+                assert_eq!(dto["used_raw"], serde_json::json!(used));
+                assert_eq!(dto["remaining"], serde_json::json!(remaining));
+            }
+            assert_eq!(
+                wallet.map(|window| (window.limit, window.used_raw, window.remaining)),
+                expected,
+                "{wire}"
+            );
+        }
+    }
 
     #[test]
     fn maps_kimi_membership_levels_to_the_six_standard_plans() {

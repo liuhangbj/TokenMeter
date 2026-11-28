@@ -1,0 +1,37 @@
+{
+  "identifier": "com.hangbits.tokenmeter.qa.wbdesktop.observe.obfix.797vlm.synthetic",
+  "productName": "TokenMeter WB Desktop Fixture Observe Fix 797vLm",
+  "mainBinaryName": "tokenmeter",
+  "app": {
+    "security": {
+      "capabilities": [
+        {
+          "identifier": "workbuddy-desktop-qa",
+          "windows": [
+            "popover",
+            "floating-orb"
+          ],
+          "permissions": [
+            "core:default",
+            "core:window:allow-show",
+            "core:window:allow-hide",
+            "core:window:allow-outer-position",
+            "core:window:allow-outer-size",
+            "core:window:allow-current-monitor",
+            "core:window:allow-start-dragging"
+          ]
+        }
+      ],
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false
+  },
+  "plugins": {
+    "updater": null
+  },
+  "build": {
+    "beforeBuildCommand": "npm run build -- --mode workbuddy-fixture"
+  }
+}
